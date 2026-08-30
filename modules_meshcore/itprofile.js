@@ -1,3 +1,4 @@
+
 /**
  * @description MeshCentral IT Profile Plugin - Agent Side
  * @note Runs in MeshCore (duktape) - ES5 compliant. All code and comments in English.
@@ -202,13 +203,101 @@ function doGetInventory(sessionid, nodeid) {
     "$procArch = if ([Environment]::Is64BitOperatingSystem) { '64-based' } else { '86-based' }; " +
     "$osSystemType = if ($os) { $os.OSArchitecture } else { $null }; " +
 
+    /*
+     * Windows Product Key
+     *
+     * Uses the supplied Get-ProductKey algorithm based on
+     * DigitalProductId instead of OA3xOriginalProductKey.
+     */
     "$productKey = $null; " +
-    "try { $sls = Get-CimInstance -Query 'SELECT * FROM SoftwareLicensingService' -ErrorAction Stop; $productKey = $sls.OA3xOriginalProductKey } catch {} ; " +
-    "if (-not $productKey) { $productKey = 'Not retrievable - check Settings > Activation' } ; " +
+
+    "function Get-ProductKey { " +
+    "    [cmdletbinding()] " +
+    "    Param ( " +
+    "        [parameter(ValueFromPipeLine=$True,ValueFromPipeLineByPropertyName=$True)] " +
+    "        [Alias('CN','__Server','IPAddress','Server')] " +
+    "        [string[]]$Computername = $Env:Computername " +
+    "    ) " +
+
+    "    Begin { " +
+    "        $map='BCDFGHJKMPQRTVWXY2346789'; " +
+    "        $hklm=2147483650; " +
+    "        $regPath='Software\\Microsoft\\Windows NT\\CurrentVersion'; " +
+    "        $regValue='DigitalProductId' " +
+    "    } " +
+
+    "    Process { " +
+    "        ForEach ($Computer in $Computername) { " +
+
+    "            If (Test-Connection -ComputerName $Computer -Count 1 -Quiet) { " +
+
+    "                Try { " +
+    "                    $OS=Get-WmiObject -ComputerName $Computer Win32_OperatingSystem -ErrorAction Stop " +
+    "                } Catch { " +
+    "                    $OS=New-Object PSObject -Property @{ " +
+    "                        Caption=$_.Exception.Message; " +
+    "                        Version=$_.Exception.Message " +
+    "                    } " +
+    "                } " +
+
+    "                Try { " +
+    "                    $remoteReg=[WMIClass]('\\\\'+$Computer+'\\root\\default:stdRegProv'); " +
+    "                    $data=$remoteReg.GetBinaryValue($hklm,$regPath,$regValue); " +
+    "                    $value=($data.uValue)[51..66]; " +
+    "                    $ProductKey=''; " +
+
+    "                    for ($i=24;$i-ge 0;$i--) { " +
+    "                        $r=0; " +
+    "                        for ($j=14;$j-ge 1;$j--) { " +
+    "                            $r=($r*256)+$value[$j]; " +
+    "                            $value[$j]=[math]::Floor([double]($r/24)); " +
+    "                            $r=$r%24 " +
+    "                        }; " +
+    "                        $ProductKey=$map[$r]+$ProductKey; " +
+    "                        if (($i%5)-eq 0 -and $i-ne 0) { " +
+    "                            $ProductKey='-'+$ProductKey " +
+    "                        } " +
+    "                    } " +
+
+    "                } Catch { " +
+    "                    $ProductKey=$_.Exception.Message " +
+    "                } " +
+
+    "                New-Object PSObject -Property @{ " +
+    "                    Computername=$Computer; " +
+    "                    ProductKey=$ProductKey; " +
+    "                    OSDescription=$OS.Caption; " +
+    "                    OSVersion=$OS.Version " +
+    "                } " +
+
+    "            } else { " +
+
+    "                New-Object PSObject -Property @{ " +
+    "                    Computername=$Computer; " +
+    "                    ProductKey='Unreachable'; " +
+    "                    OSDescription='Unreachable'; " +
+    "                    OSVersion='Unreachable' " +
+    "                } " +
+
+    "            } " +
+    "        } " +
+    "    } " +
+    "} " +
+
+    "$productKeyResult=@(Get-ProductKey -Computername $env:COMPUTERNAME | Select-Object -First 1); " +
+
+    "if ($productKeyResult -and $productKeyResult[0].ProductKey -and $productKeyResult[0].ProductKey -notin @('Unreachable')) { " +
+    "    $productKey=$productKeyResult[0].ProductKey " +
+    "} else { " +
+    "    $productKey='Not retrievable - check Settings > Activation' " +
+    "} ; " +
 
     "$physicalAdapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue); $hasWifi = @($physicalAdapters | Where-Object { $_.NdisPhysicalMedium -eq 9 -or $_.Name -match 'wi-?fi|wireless' -or $_.InterfaceDescription -match 'wi-?fi|wireless' }).Count -gt 0; $hasLan = @($physicalAdapters | Where-Object { ($_.MediaType -eq '802.3' -or $_.NdisPhysicalMedium -eq 14) -and $_.Name -notmatch 'wi-?fi|wireless' -and $_.InterfaceDescription -notmatch 'wi-?fi|wireless' }).Count -gt 0; $connectionTypes = @(); if ($hasWifi) { $connectionTypes += 'WiFi' }; if ($hasLan) { $connectionTypes += 'LAN' }; $connType = if ($connectionTypes.Count) { $connectionTypes -join ' / ' } else { 'Not detected' }; " +
+
     "$activeAdapter = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1; " +
+
     "$ipv4 = $null; $gateway = $null; $dns = $null; $subnet = $null; " +
+
     "if ($activeAdapter) { $ipv4 = ($activeAdapter.IPv4Address | Select-Object -First 1).IPAddress; $gateway = ($activeAdapter.IPv4DefaultGateway | Select-Object -First 1).NextHop; $dns = ($activeAdapter.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | Select-Object -First 1).ServerAddresses -join ', '; $prefixLen = ($activeAdapter.IPv4Address | Select-Object -First 1).PrefixLength; if ($prefixLen) { $subnet = ([System.Net.IPAddress]([math]::Pow(2,32) - [math]::Pow(2,32-$prefixLen))).IPAddressToString } } ; " +
 
     "$loginName = if ($cs) { $cs.UserName } else { $null }; " +
@@ -221,26 +310,60 @@ function doGetInventory(sessionid, nodeid) {
     "try { $usbStart = (Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\USBSTOR' -Name Start -ErrorAction Stop).Start; if ($usbStart -eq 4) { $usbStorage = 'Disabled' } } catch {} ; " +
 
     "$windowsImageDate = if ($os -and $os.InstallDate) { $os.InstallDate.ToString('yyyy-MM-dd') } else { $null } ; " +
+
     "$restorePointDate = $null; " +
     "try { $rp = Get-ComputerRestorePoint | Sort-Object CreationTime -Descending | Select-Object -First 1; if ($rp) { $restorePointDate = $rp.ConvertToDateTime($rp.CreationTime).ToString('yyyy-MM-dd HH:mm:ss') } } catch {} ; " +
 
     "$uninstallPaths = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); " +
+
     "$installedRaw = @(); " +
-    "foreach ($p in $uninstallPaths) { try { $items = Get-ItemProperty $p -ErrorAction SilentlyContinue; foreach ($i in $items) { if ($i.DisplayName) { $installedRaw += [PSCustomObject]@{ name = [string]$i.DisplayName; version = [string]$i.DisplayVersion } } } } catch {} } ; " +
+
+    "foreach ($p in $uninstallPaths) { " +
+    "    try { " +
+    "        $items = Get-ItemProperty $p -ErrorAction SilentlyContinue; " +
+    "        foreach ($i in $items) { " +
+    "            if ($i.DisplayName) { " +
+    "                $installedRaw += [PSCustomObject]@{ " +
+    "                    name = [string]$i.DisplayName; " +
+    "                    version = [string]$i.DisplayVersion " +
+    "                } " +
+    "            } " +
+    "        } " +
+    "    } catch {} " +
+    "} ; " +
+
     "$installedRaw = @($installedRaw | Sort-Object name -Unique); " +
 
-    "$checklist = @('7-Zip','AnyDesk','DigitalPersona','Foxit PDF Reader','FortiClient','Google Chrome','Google Drive','Hamachi','HWiNFO','Microsoft Access Database Engine','MySQL Connector','MySQL Connector Net','MySQL Server','MySQL Tools','pCloud','SAP Crystal Reports Runtime','SIDConnect','SmartPSS','Viber','Visual Basic 6(Manual Check)','WhatsApp','Wazuh','WPS','Zoom'); " +
+    "$checklist = @('Visual Basic 6(Manual Check)','AnyDesk','Google Chrome','Foxit PDF Reader','HWiNFO','WPS','Zoom','7-Zip','Hamachi','MySQL Connector','Google Drive','pCloud','MySQL Tools','MySQL Server','SmartPSS','Viber','WhatsApp','SIDConnect','FortiClient','Wazuh','MySQL Connector Net','Microsoft Access Database Engine','SAP Crystal Reports Runtime','DigitalPersona'); " +
+
     "$checklistResult = @{}; " +
-    "foreach ($item in $checklist) { $found = $installedRaw | Where-Object { $_.name -match [Regex]::Escape($item) } | Select-Object -First 1; $checklistResult[$item] = if ($found) { $found.version } else { $null } } ; " +
+
+    "foreach ($item in $checklist) { " +
+    "    $found = $installedRaw | Where-Object { $_.name -match [Regex]::Escape($item) } | Select-Object -First 1; " +
+    "    $checklistResult[$item] = if ($found) { $found.version } else { $null } " +
+    "} ; " +
 
     "$result = @{ " +
+
     "builtType = $builtType; " +
     "manufacturer = if ($cs) { $cs.Manufacturer } else { $null }; " +
     "model = if ($cs) { $cs.Model } else { $null }; " +
     "serialNumber = if ($bios) { $bios.SerialNumber } else { $null }; " +
     "biosVersion = if ($bios) { $bios.SMBIOSBIOSVersion } else { $null }; " +
-    "motherboard = @{ manufacturer = if ($baseboard) { $baseboard.Manufacturer } else { $null }; product = if ($baseboard) { $baseboard.Product } else { $null }; serialNumber = if ($baseboard) { $baseboard.SerialNumber } else { $null } }; " +
-    "cpu = @{ name = if ($cpu) { $cpu.Name } else { $null }; manufacturer = if ($cpu) { $cpu.Manufacturer } else { $null }; cores = if ($cpu) { $cpu.NumberOfCores } else { $null }; logicalProcessors = if ($cpu) { $cpu.NumberOfLogicalProcessors } else { $null } }; " +
+
+    "motherboard = @{ " +
+    "manufacturer = if ($baseboard) { $baseboard.Manufacturer } else { $null }; " +
+    "product = if ($baseboard) { $baseboard.Product } else { $null }; " +
+    "serialNumber = if ($baseboard) { $baseboard.SerialNumber } else { $null } " +
+    "}; " +
+
+    "cpu = @{ " +
+    "name = if ($cpu) { $cpu.Name } else { $null }; " +
+    "manufacturer = if ($cpu) { $cpu.Manufacturer } else { $null }; " +
+    "cores = if ($cpu) { $cpu.NumberOfCores } else { $null }; " +
+    "logicalProcessors = if ($cpu) { $cpu.NumberOfLogicalProcessors } else { $null } " +
+    "}; " +
+
     "memoryModules = $memModules; " +
     "memoryTotalGB = $memTotalGB; " +
     "storage = $storage; " +
@@ -253,11 +376,14 @@ function doGetInventory(sessionid, nodeid) {
     "externalDrives = $externalDrives; " +
     "webcam = $webcam; " +
     "audioDevices = $audioDevices; " +
+
     "builtCategory = $builtCategory; " +
     "processorType = $procArch; " +
     "operatingSystem = if ($os) { $os.Caption } else { $null }; " +
     "osVersion = if ($os) { $os.Version } else { $null }; " +
+
     "productKey = $productKey; " +
+
     "systemType = $osSystemType; " +
     "ipv4Address = $ipv4; " +
     "subnetMask = $subnet; " +
@@ -273,7 +399,9 @@ function doGetInventory(sessionid, nodeid) {
     "installedSoftwareChecklist = $checklistResult; " +
     "installedSoftwareAll = $installedRaw; " +
     "collectedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') " +
+
     "}; " +
+
     "$result | ConvertTo-Json -Compress -Depth 6; " +
 
     "} catch { " +
