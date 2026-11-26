@@ -1,15 +1,22 @@
 "use strict";
 
+var crypto = require('crypto');
+
 module.exports.itprofile = function (parent) {
     var obj = {};
     obj.parent = parent;
     obj.meshServer = parent.parent;
 
-    // Functions exposed to the frontend browser
-    obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable'];
+    // Functions exposed to the frontend browser. MeshCentral serializes each one with toString(), so they must be
+    // self-contained: no closure variables, only pluginHandler.itprofile.* and browser globals.
+    obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable',
+        'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'recheckAccess', 'accessGate', 'onAccess', 'applyPermissions'];
 
     obj.server_startup = function () {
-        console.log('IT Profile plugin loaded on server.');
+        obj._permsRegistered = obj.registerPermissions();
+        console.log('IT Profile plugin loaded on server. ' + (obj._permsRegistered
+            ? 'Plugin permissions registered (default: denied).'
+            : 'No working plugin permission API: only full administrators can use it.'));
     };
 
     // ==========================================
@@ -21,6 +28,16 @@ module.exports.itprofile = function (parent) {
         if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
 
         pluginHandler.registerPluginTab({ tabTitle: 'IT Profile', tabId: 'pluginItProfile' });
+
+        // Permission gate: the server decides what this user may do on this device. Nothing is drawn until it has answered.
+        var ph = pluginHandler.itprofile;
+        ph.requestAccess();
+        // Re-check while the tab is in use so a grant or revoke applies without a page reload (throttled in requestAccess).
+        if (!ph._accessTimer) ph._accessTimer = setInterval(function () {
+            try { if (!document.hidden && document.getElementById('pluginItProfile')) ph.requestAccess(); } catch (e) { }
+        }, 10000);
+        if (!ph.accessGate()) return;
+        if (document.getElementById('itprofRoot')) { ph.applyPermissions(); return; }   // already built: leave it alone
 
         var today = new Date().toISOString().slice(0, 10);
 
@@ -45,175 +62,44 @@ module.exports.itprofile = function (parent) {
             + '</div>';
 
         QA('pluginItProfile', html);
+        ph.applyPermissions();
 
-        var btn = document.getElementById('itprofRefreshBtn');
-// ==========================================
-// Production-safe Scan Device button handler
-// Uses event delegation because Server may
-// render/re-render the plugin tab asynchronously.
-// ==========================================
-if (!document._itprofileRefreshHandlerInstalled) {
+        // One delegated handler for the Scan Device button (the tab is re-rendered by MeshCentral from time to time).
+        if (!document._itprofileScanHandler) {
+            document._itprofileScanHandler = true;
+            document.addEventListener('click', function (event) {
+                var btn = event ? event.target : null;
+                while (btn && btn !== document && btn.id !== 'itprofRefreshBtn') btn = btn.parentNode;
+                if (!btn || btn === document) return;
+                event.preventDefault();
 
-    document._itprofileRefreshHandlerInstalled = true;
+                var p = pluginHandler.itprofile;
+                // The server checks again; this only avoids sending a request that is certain to be refused.
+                if (!p.elCan('deviceTab') || !p.elCan('runScan')) return;
+                if (typeof currentNode === 'undefined' || currentNode == null || !currentNode._id) { p.loadInventoryError(null, { message: 'No device selected.' }); return; }
 
-    document.addEventListener('click', function (event) {
+                QH('itprofSummary', '');
+                QH('itprofStatus', 'Scanning endpoint for inventory data... (first run may take longer while WMI/CIM queries complete.)');
+                var printButton = document.getElementById('itprofPrintBtn');
+                if (printButton) printButton.disabled = true;
+                btn.disabled = true;    // stays off until the answer arrives (applyPermissions), or after 3 minutes
 
-        event = event || window.event;
-
-        var target = event.target || event.srcElement;
-
-        if (!target) return;
-
-        // Handle clicks on the button itself
-        // or on an element inside the button.
-        var scanButton = target;
-
-        while (scanButton && scanButton !== document) {
-
-            if (scanButton.id === 'itprofRefreshBtn') {
-                break;
-            }
-
-            scanButton = scanButton.parentNode;
-        }
-
-        if (!scanButton || scanButton === document) return;
-
-        if (event.preventDefault) {
-            event.preventDefault();
-        }
-
-        // Make sure we still have a selected device.
-        if (typeof currentNode === 'undefined' ||
-            !currentNode ||
-            !currentNode._id) {
-
-            if (pluginHandler.itprofile &&
-                pluginHandler.itprofile.loadInventoryError) {
-
-                pluginHandler.itprofile.loadInventoryError(
-                    null,
-                    {
-                        message: 'No device selected.'
-                    }
-                );
-            }
-
-            return;
-        }
-
-        var summary = document.getElementById('itprofSummary');
-        var status = document.getElementById('itprofStatus');
-        var printButton = document.getElementById('itprofPrintBtn');
-
-        if (summary) {
-            QH('itprofSummary', '');
-        }
-
-        if (status) {
-            QH(
-                'itprofStatus',
-                'Scanning endpoint for inventory data... ' +
-                '(first run may take longer while WMI/CIM queries complete.)'
-            );
-        }
-
-        if (printButton) {
-            printButton.disabled = true;
-        }
-
-        // Prevent accidental double-click scans.
-        scanButton.disabled = true;
-
-        try {
-
-            var request = {
-                action: 'plugin',
-                plugin: 'itprofile',
-                pluginaction: 'getInventory',
-                nodeid: currentNode._id
-            };
-
-            // Server normally exposes meshserver.
-            if (typeof meshserver !== 'undefined' &&
-                meshserver !== null &&
-                typeof meshserver.send === 'function') {
-
-                if (status) {
-                    QH(
-                        'itprofStatus',
-                        'Sending inventory request to server...'
-                    );
+                try {
+                    meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'getInventory', nodeid: currentNode._id });
+                } catch (err) {
+                    p.loadInventoryError(null, { message: 'Could not send the request: ' + (err && err.message ? err.message : String(err)) });
+                    return;
                 }
-
-                meshserver.send(request);
-
-            // Compatibility fallback.
-            } else if (typeof server !== 'undefined' &&
-                       server !== null &&
-                       typeof server.send === 'function') {
-
-                if (status) {
-                    QH(
-                        'itprofStatus',
-                        'Sending inventory request to server...'
-                    );
-                }
-
-                server.send(request);
-
-            } else {
-
-                throw new Error(
-                    'Server WebSocket object not found.'
-                );
-            }
-
-        } catch (err) {
-
-            scanButton.disabled = false;
-
-            if (pluginHandler.itprofile &&
-                pluginHandler.itprofile.loadInventoryError) {
-
-                pluginHandler.itprofile.loadInventoryError(
-                    null,
-                    {
-                        message: 'WebSocket Error: ' +
-                            (err && err.message ?
-                                err.message :
-                                String(err))
-                    }
-                );
-            }
-
-            return;
+                setTimeout(function () { try { pluginHandler.itprofile.applyPermissions(); } catch (e) { } }, 180000);
+            }, false);
         }
-
-        // Re-enable after a short delay.
-        // The button can still be clicked again once
-        // the previous request has been sent.
-        setTimeout(function () {
-
-            if (scanButton) {
-                scanButton.disabled = false;
-            }
-
-        }, 1000);
-
-    }, false);
-}
     };
 
     obj.loadInventoryData = function (serverObj, msg) {
-        function esc(s) {
-            if (s == null) return '';
-            return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-        }
-        function joinList(arr, fallback) {
-            if (!arr || arr.length === 0) return fallback;
-            return arr.join(', ');
-        }
+        var ph = pluginHandler.itprofile, esc = ph.esc;
+        // Not allowed on this device (any more), or a late answer that belongs to another device: show nothing.
+        if (!ph.elCan('deviceTab') || !ph.elCan('runScan') || !ph.forCurrentNode(msg)) return;
+        ph.applyPermissions();   // the scan is over: re-enable the button
 
         var statusEl = document.getElementById('itprofStatus');
         var summaryEl = document.getElementById('itprofSummary');
@@ -488,14 +374,13 @@ if (!document._itprofileRefreshHandlerInstalled) {
         pluginHandler.itprofile._lastScan = d;
     };
 
+
     obj.buildPrintable = function (dOverride) {
-        var d = dOverride || (pluginHandler.itprofile && pluginHandler.itprofile._lastScan);
+        var ph = pluginHandler.itprofile, esc = ph.esc;
+        if (!ph.elCan('deviceTab') || !ph.elCan('runScan')) return;
+        var d = dOverride || ph._lastScan;
         if (!d) return;
 
-        function esc(s) {
-            if (s == null) return '';
-            return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        }
         function val(id) {
             var el = document.getElementById(id);
             return el ? esc(el.value) : '';
@@ -557,7 +442,11 @@ if (!document._itprofileRefreshHandlerInstalled) {
         w.document.close();
     };
 
+
     obj.loadInventoryError = function (serverObj, msg) {
+        var ph = pluginHandler.itprofile;
+        if (msg != null && msg.nodeid != null && !ph.forCurrentNode(msg)) return;   // late answer for another device
+
         var statusEl = document.getElementById('itprofStatus');
         var summaryEl = document.getElementById('itprofSummary');
 
@@ -565,98 +454,297 @@ if (!document._itprofileRefreshHandlerInstalled) {
 
         if (summaryEl) {
             var errorText = (msg && msg.message) ? msg.message : 'Unknown error occurred.';
-            summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Error:</b> ' + String(errorText).replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</span>';
+            summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Error:</b> ' + ph.esc(errorText) + '</span>';
         }
+        ph.applyPermissions();
     };
 
     // ==========================================
-    // Part 2: Server-Side Code (Message Routing)
+    // Part 1b: Client-side permission handling (exported, serialized with toString: keep self-contained)
+    // The browser only mirrors what the server decided. The server enforces every rule again on every request.
     // ==========================================
 
-    obj.serveraction = function (command, myparent, grandparent) {
-        if (command.plugin !== 'itprofile') return;
+    obj.esc = function (s) {
+        if (s == null) return '';
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    };
 
-        var sessionid = null;
+    obj.forCurrentNode = function (msg) {                     // true when a server message is about the device on screen
+        return (msg != null && typeof currentNode != 'undefined' && currentNode != null && msg.nodeid === currentNode._id);
+    };
+
+    obj.elCan = function (key) {                              // true only when the server said yes for THIS device
+        var a = pluginHandler.itprofile.access;
+        return (a != null && typeof currentNode != 'undefined' && currentNode != null && a.nodeid == currentNode._id && a.allowed[key] === true);
+    };
+
+    obj.requestAccess = function () {                         // one request per device and 5 s
+        var ph = pluginHandler.itprofile;
+        if (typeof currentNode == 'undefined' || currentNode == null) return;
+        var now = Date.now(), asked = ph._accessAsked;
+        if (asked != null && asked.nodeid == currentNode._id && (now - asked.t) < 5000) return;
+        ph._accessAsked = { nodeid: currentNode._id, t: now };
+        meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'checkAccess', nodeid: currentNode._id });
+    };
+
+    obj.recheckAccess = function () {
+        var ph = pluginHandler.itprofile;
+        ph._accessAsked = null; ph.access = null; ph.accessGate();
+        return false;
+    };
+
+    obj.accessGate = function () {                            // true when the tab may be drawn; otherwise draws a notice
+        var ph = pluginHandler.itprofile;
+        var tab = document.getElementById('pluginItProfile');
+        if (!tab) return false;
+        var a = ph.access, known = (a != null && typeof currentNode != 'undefined' && currentNode != null && a.nodeid == currentNode._id);
+        if (known && a.allowed.deviceTab === true) { if (document.getElementById('itprofNotice')) tab.innerHTML = ''; return true; }
+        var key = known ? 'denied' : 'checking';
+        var cur = document.getElementById('itprofNotice');
+        if (!cur || cur.getAttribute('data-k') != key) {
+            tab.innerHTML = ('<div id=itprofNotice data-k=' + key + ' style="padding:18px 14px;opacity:.85">' +
+                (known ? 'You do not have permission to use this plugin for this device. Ask a MeshCentral administrator to grant it in the permissions dialog. <a href=# onclick="return pluginHandler.itprofile.recheckAccess()">Check again</a>'
+                       : 'Checking permissions&hellip;') + '</div>');
+        }
+        if (!known) ph.requestAccess();
+        return false;
+    };
+
+    obj.applyPermissions = function () {                      // hide what this user may not use (tab already built)
+        var ph = pluginHandler.itprofile, can = ph.elCan('runScan');
+        var b = document.getElementById('itprofRefreshBtn');
+        if (b) { b.disabled = !can; b.style.display = can ? '' : 'none'; }
+        var st = document.getElementById('itprofStatus');
+        if (!can && st) st.innerHTML = 'You can view this tab, but you do not have permission to run scans on this device.';
+    };
+
+    obj.onAccess = function (server, message) {
+        var ph = pluginHandler.itprofile, prev = ph.access;
+        if (message == null || message.allowed == null || typeof message.allowed != 'object') return;
+        ph.access = { nodeid: message.nodeid, allowed: message.allowed };
+        if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != message.nodeid) return;
+        var same = prev != null && prev.nodeid == ph.access.nodeid && JSON.stringify(prev.allowed) == JSON.stringify(ph.access.allowed);
+        if (same && (document.getElementById('itprofRoot') || document.getElementById('itprofNotice'))) return;          // unchanged: leave the tab alone
+        // changed: drop the tab and any cached scan data, then rebuild with only what is allowed
+        var tabEl = document.getElementById('pluginItProfile');
+        if (document.getElementById('itprofRoot') && tabEl) tabEl.innerHTML = '';
+        ph._lastScan = null;
+        ph.onDeviceRefreshEnd();
+    };
+
+    // ==========================================
+    // Part 2: Server-side permissions (default: denied)
+    // ==========================================
+
+    obj.PERMISSIONS = {
+        deviceTab: { title: 'IT Profile: View the IT Profile tab on a device', desc: 'Lets the user open the IT Profile tab for devices they can access.', default: 'denied' },
+        runScan:   { title: 'IT Profile: Run an inventory scan', desc: 'Lets the user start a hardware/software inventory scan on the device and view or print the result. Also needs the tab permission.', default: 'denied' }
+    };
+    obj.REQUEST_TTL = 3 * 60 * 1000;               // a scan must answer within 3 minutes
+    obj.MAX_RESULT_CHARS = 2 * 1024 * 1024;        // an agent result larger than this is discarded
+    obj._pending = Object.create(null);            // reqid  -> { sid, uid, nodeid, t }   one entry per scan in flight
+    obj._busy = Object.create(null);               // nodeid -> reqid                     one scan per device at a time
+    obj._logged = Object.create(null);
+    obj._loggedCount = 0;
+    obj._permsRegistered = false;
+
+    // Throttled, sanitised console logging: nothing a browser or agent sent reaches the console raw.
+    obj.log = function (key, text) {
         try {
-            sessionid = myparent.ws.sessionId;
-        } catch (e) {}
+            var now = Date.now(), k = String(key).substring(0, 200);
+            if (obj._logged[k] != null && (now - obj._logged[k]) < 60000) return;
+            if (obj._loggedCount > 1000) { obj._logged = Object.create(null); obj._loggedCount = 0; }
+            if (obj._logged[k] == null) obj._loggedCount++;
+            obj._logged[k] = now;
+            console.log('IT Profile: ' + String(text).replace(/[^\x20-\x7e]/g, '?').substring(0, 300));
+        } catch (e) { }
+    };
 
-        var currentSessionid = command.sessionid || sessionid;
+    obj.validNodeId = function (nodeid) {
+        return (typeof nodeid == 'string' && /^node\/[\w.-]*\/[\w@$+-]{8,100}$/.test(nodeid));
+    };
 
-        switch (command.pluginaction) {
-
-            case 'getInventory':
-
-    console.log(
-        '[IT Profile] getInventory request received. Node:',
-        command.nodeid,
-        'Session:',
-        currentSessionid
-    );
-
-    var agent = obj.meshServer.webserver.wsagents[command.nodeid];
-
-    if (agent != null) {
-
-        console.log(
-            '[IT Profile] Sending inventory request to agent:',
-            command.nodeid
-        );
-
-        agent.send(JSON.stringify({
-            action: 'plugin',
-            plugin: 'itprofile',
-            pluginaction: 'getInventory',
-            sessionid: currentSessionid,
-            nodeid: command.nodeid
-        }));
-
-    } else {
-
-        console.log(
-            '[IT Profile] Agent not connected:',
-            command.nodeid
-        );
-
-        if (currentSessionid &&
-            obj.meshServer.webserver.wssessions2 &&
-            obj.meshServer.webserver.wssessions2[currentSessionid]) {
-
-            obj.meshServer.webserver.wssessions2[currentSessionid].send(
-                JSON.stringify({
-                    action: 'plugin',
-                    plugin: 'itprofile',
-                    method: 'loadInventoryError',
-                    message: 'Agent is offline or disconnected.',
-                    nodeid: command.nodeid
-                })
-            );
+    obj.permissionHost = function () {
+        var c = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
+        for (var i = 0; i < c.length; i++) {
+            if (c[i] != null && typeof c[i].registerPermissions == 'function' && typeof c[i].getAccessPermissions == 'function') return c[i];
         }
-    }
+        return null;
+    };
 
-    break;
+    obj.registerPermissions = function () {
+        var host = obj.permissionHost();
+        if (host == null) return false;
+        try { host.registerPermissions('itprofile', obj.PERMISSIONS); }
+        catch (e) { obj.log('register', 'could not register plugin permissions: ' + ((e && e.message) || e)); return false; }
+        // Without a registration MeshCentral's getAccessPermissions answers "nothing" for everybody, administrators
+        // included. Check it is really there so that, if it is not, full administrators keep working (see canUse).
+        if (host.pluginPermissions != null && host.pluginPermissions['itprofile'] == null) return false;
+        return true;
+    };
 
-            case 'inventoryData':
-            case 'inventoryError':
-                var targetSessionid = command.sessionid;
-                var response = {
-                    action: 'plugin',
-                    plugin: 'itprofile',
-                    method: command.pluginaction === 'inventoryData' ? 'loadInventoryData' : 'loadInventoryError',
-                    data: command.data,
-                    message: command.message,
-                    nodeid: command.nodeid
-                };
+    // Resolves true / false. Fails closed: without a working permission system only full administrators pass.
+    obj.canUse = function (user, key, ctx) {
+        if (user == null) return Promise.resolve(false);
+        var admin = ((user.siteadmin >>> 0) === 0xFFFFFFFF);
+        var host = (obj._permsRegistered === true) ? obj.permissionHost() : null;
+        if (host == null) {
+            if (!admin) obj.log('noapi|' + user._id, 'refused "' + key + '" for ' + user._id + ': no working plugin permission API, only full administrators are allowed');
+            return Promise.resolve(admin);
+        }
+        try {
+            // ctx.meshid is always the mesh MeshCentral's database holds for the device (see authorize), never a browser value.
+            return Promise.resolve(host.getAccessPermissions('itprofile', user, ctx)).then(function (has) {
+                var ok = false;
+                if (typeof has == 'function') ok = (has(key) === true);
+                else if (Array.isArray(has)) ok = (has.indexOf(key) >= 0);
+                else if (has != null && typeof has == 'object') ok = (has[key] === true);
+                if (!ok) obj.log('deny|' + user._id + '|' + key + '|' + ctx.nodeid, 'refused "' + key + '" for ' + user._id + ' on ' + ctx.nodeid);
+                return ok;
+            }).catch(function (e) {
+                obj.log('throw|' + key, 'permission check failed, access denied: ' + ((e && e.message) || e));
+                return false;
+            });
+        } catch (e) {
+            obj.log('throw|' + key, 'permission check failed, access denied: ' + ((e && e.message) || e));
+            return Promise.resolve(false);
+        }
+    };
 
-                if (targetSessionid && obj.meshServer.webserver.wssessions2 && obj.meshServer.webserver.wssessions2[targetSessionid]) {
+    // Resolves { allowed: { deviceTab, runScan } }. This is the single decision point for everything the plugin does.
+    //  - the user is re-read from MeshCentral, so a deleted or changed account is seen at once
+    //  - the device and its mesh come from MeshCentral's database (GetNodeWithRights), not from the browser
+    //  - the user needs normal MeshCentral rights on the device AND the plugin permission
+    //  - scanning also needs the tab permission: you manage what you are allowed to view
+    obj.authorize = function (user, nodeid) {
+        var none = { deviceTab: false, runScan: false };
+        return new Promise(function (resolve) {
+            try {
+                var web = obj.meshServer.webserver, live = (user != null && web.users) ? web.users[user._id] : null;
+                if (live == null || !obj.validNodeId(nodeid)) { resolve({ allowed: none }); return; }
+                var domains = (obj.meshServer.config && obj.meshServer.config.domains) || {};
+                var domain = domains[live.domain] || { id: live.domain };
+                web.GetNodeWithRights(domain, live, nodeid, function (node, rights) {
                     try {
-                        obj.meshServer.webserver.wssessions2[targetSessionid].send(JSON.stringify(response));
-                    } catch (e) {
-                        console.log('IT Profile routing error:', e);
-                    }
-                }
-                break;
+                        if (node == null || typeof node.meshid != 'string' || !rights) {
+                            obj.log('rights|' + live._id + '|' + nodeid, 'refused ' + live._id + ' on ' + nodeid + ': no MeshCentral rights on the device');
+                            resolve({ allowed: none }); return;
+                        }
+                        var ctx = { nodeid: nodeid, meshid: node.meshid }, keys = Object.keys(obj.PERMISSIONS);
+                        Promise.all(keys.map(function (k) { return obj.canUse(live, k, ctx); })).then(function (r) {
+                            var allowed = {};
+                            keys.forEach(function (k, i) { allowed[k] = (r[i] === true); });
+                            allowed.runScan = (allowed.runScan && allowed.deviceTab);
+                            resolve({ allowed: allowed });
+                        }, function () { resolve({ allowed: none }); });
+                    } catch (e) { resolve({ allowed: none }); }
+                });
+            } catch (e) { resolve({ allowed: none }); }
+        });
+    };
+
+    // ==========================================
+    // Part 3: Server-side message routing. Everything a browser or an agent sends passes through serveraction().
+    // ==========================================
+
+    obj.sendAccess = function (ws, nodeid, allowed) {
+        try { ws.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'onAccess', nodeid: nodeid, allowed: allowed })); } catch (e) { }
+    };
+
+    obj.sendError = function (ws, nodeid, text) {
+        try { ws.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', message: text, nodeid: nodeid })); } catch (e) { }
+    };
+
+    obj.finish = function (reqid) {                 // closes a request: it can be answered once
+        var e = obj._pending[reqid];
+        delete obj._pending[reqid];
+        if (e != null && obj._busy[e.nodeid] === reqid) delete obj._busy[e.nodeid];
+        return e;
+    };
+
+    obj.prune = function () {
+        var now = Date.now();
+        Object.keys(obj._pending).forEach(function (k) { if ((now - obj._pending[k].t) > obj.REQUEST_TTL) obj.finish(k); });
+    };
+
+    obj.startScan = function (user, ws, nodeid) {
+        return obj.authorize(user, nodeid).then(function (r) {
+            if (r.allowed.runScan !== true) { obj.sendAccess(ws, nodeid, r.allowed); return; }   // refused: the tab learns it has no access
+            var sid = ws.sessionId, agent = obj.meshServer.webserver.wsagents[nodeid];
+            if (typeof sid != 'string' || agent == null || agent.dbNodeKey !== nodeid) { obj.sendError(ws, nodeid, 'Agent is offline or disconnected.'); return; }
+            obj.prune();
+            if (obj._busy[nodeid] != null) { obj.sendError(ws, nodeid, 'A scan is already running on this device. Wait for it to finish.'); return; }
+            var reqid = crypto.randomBytes(16).toString('hex');
+            obj._pending[reqid] = { sid: sid, uid: user._id, nodeid: nodeid, t: Date.now() };
+            obj._busy[nodeid] = reqid;
+            try {
+                // The agent is told nothing about who asked: only the one-time id it must echo back.
+                agent.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', pluginaction: 'getInventory', reqid: reqid }));
+            } catch (e) {
+                obj.finish(reqid);
+                obj.sendError(ws, nodeid, 'Could not reach the agent.');
+                return;
+            }
+            console.log('IT Profile: scan started by ' + String(user._id).replace(/[^\x20-\x7e]/g, '?') + ' on ' + nodeid);
+        });
+    };
+
+    // Agent results are delivered only to the session that asked, only once, only from the device that was asked,
+    // and only while that user still holds the permissions.
+    obj.fromAgent = function (command, agent) {
+        var kind = command.pluginaction;
+        if (kind !== 'inventoryData' && kind !== 'inventoryError') return;      // an agent can only answer, never start anything
+        if (typeof command.reqid != 'string' || !/^[0-9a-f]{32}$/.test(command.reqid)) return;
+        var e = obj._pending[command.reqid];
+        if (e == null) { obj.log('stray|' + agent.dbNodeKey, 'dropped an agent result with no matching request (device ' + agent.dbNodeKey + ')'); return; }
+        if (e.nodeid !== agent.dbNodeKey) { obj.log('wrongnode|' + agent.dbNodeKey, 'dropped a result sent by device ' + agent.dbNodeKey + ' for a request made to ' + e.nodeid); return; }
+        obj.finish(command.reqid);
+        if ((Date.now() - e.t) > obj.REQUEST_TTL) return;
+
+        var response = { action: 'plugin', plugin: 'itprofile', nodeid: e.nodeid };
+        if (kind === 'inventoryData' && command.success === true && command.data != null && typeof command.data == 'object') {
+            response.method = 'loadInventoryData'; response.data = command.data;
+        } else {
+            response.method = 'loadInventoryError';
+            response.message = (typeof command.message == 'string') ? command.message.substring(0, 2000) : 'The agent did not return inventory data.';
         }
+        var text = JSON.stringify(response);
+        if (text.length > obj.MAX_RESULT_CHARS) {
+            text = JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', nodeid: e.nodeid, message: 'The agent result was too large and was discarded.' });
+        }
+
+        var web = obj.meshServer.webserver;
+        obj.authorize(web.users ? web.users[e.uid] : null, e.nodeid).then(function (r) {
+            var ws = web.wssessions2 ? web.wssessions2[e.sid] : null;
+            if (ws == null || (ws.userid != null && ws.userid !== e.uid)) return;
+            if (r.allowed.runScan === true) { try { ws.send(text); } catch (x) { } }
+            else obj.sendAccess(ws, e.nodeid, r.allowed);                       // permission was revoked while the scan ran
+        });
+    };
+
+    obj.fromBrowser = function (command, session) {
+        var nodeid = command.nodeid, ws = session.ws, user = session.user;
+        if (!obj.validNodeId(nodeid)) return;
+        if (command.pluginaction === 'checkAccess') {
+            var now = Date.now();
+            if (ws._itprofileCheck != null && (now - ws._itprofileCheck) < 2000) return;    // per-session throttle
+            ws._itprofileCheck = now;
+            obj.authorize(user, nodeid).then(function (r) { obj.sendAccess(ws, nodeid, r.allowed); });
+            return;
+        }
+        if (command.pluginaction === 'getInventory') { obj.startScan(user, ws, nodeid); return; }
+        if (command.pluginaction === 'inventoryData' || command.pluginaction === 'inventoryError') {
+            obj.log('spoof|' + user._id, 'ignored an agent-only message sent by a browser session of ' + user._id);
+        }
+        // every other action from a browser is ignored
+    };
+
+    obj.serveraction = function (command, myparent, grandparent) {
+        try {
+            if (command == null || command.plugin !== 'itprofile' || myparent == null) return;
+            if (typeof myparent.dbNodeKey == 'string') { obj.fromAgent(command, myparent); return; }              // a connected agent
+            if (myparent.user != null && myparent.ws != null) { obj.fromBrowser(command, myparent); return; }     // a logged-in browser session
+        } catch (e) { obj.log('error', 'serveraction error: ' + ((e && e.message) || e)); }
     };
 
     return obj;

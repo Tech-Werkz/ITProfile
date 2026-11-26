@@ -9,33 +9,48 @@ var mesh;
 var obj = this;
 
 /**
- * Main consoleaction handler - receives commands routed from the server
+ * Entry point called by the MeshCore engine for every plugin message.
+ *
+ * Only the plugin's own server-side request is accepted. MeshCentral can hand an agent a plugin
+ * message by two other routes that never pass the server-side permission check: a browser command
+ * flagged routeToNode, and the device console ("plugin itprofile ..."). Both are refused here.
  */
 function consoleaction(args, rights, sessionid, parent) {
-    mesh = parent;
-
-    var fnname = null;
-
-    if (typeof args['_'] != 'undefined') {
-        fnname = args['_'][1];
-    } else if (args.pluginaction) {
-        fnname = args.pluginaction;
+    if (args != null && typeof args['_'] !== 'undefined') {
+        return 'IT Profile has no console commands. Use the IT Profile tab on the device.';
     }
 
-    if (fnname == null) {
+    if (rights != null || sessionid != null || !isServerRequest(args)) {
         return;
     }
 
-    var currentSessionid = args.sessionid || sessionid;
+    mesh = parent;
 
-    switch (fnname) {
-        case 'getInventory':
-            doGetInventory(currentSessionid, args.nodeid);
-            break;
+    // Scans are heavy (PowerShell + WMI) and block this thread, so do not chain them back to back.
+    var now = new Date().getTime();
 
-        default:
-            break;
+    if (lastScanStart != 0 && (now - lastScanStart) < 5000) {
+        sendResult('inventoryError', false, null, 'A scan ran moments ago. Try again in a few seconds.', args.reqid);
+        return;
     }
+
+    lastScanStart = now;
+    doGetInventory(args.reqid);
+}
+
+var lastScanStart = 0;
+
+/**
+ * True only for the request the plugin's server side builds after it has checked the user.
+ * That request carries a one-time reqid and none of the fields MeshCentral adds when it routes a
+ * browser command to the agent (userid, username, sessionid, rights).
+ */
+function isServerRequest(args) {
+    if (args == null || typeof args !== 'object') { return false; }
+    if (args.action !== 'plugin' || args.plugin !== 'itprofile' || args.pluginaction !== 'getInventory') { return false; }
+    if (typeof args.reqid !== 'string' || !/^[0-9a-f]{32}$/.test(args.reqid)) { return false; }
+    if (args.userid != null || args.username != null || args.sessionid != null || args.rights != null) { return false; }
+    return true;
 }
 
 /**
@@ -125,9 +140,10 @@ function runPowerShell(command, callback) {
 }
 
 /**
- * Packages and sends the final result back to the server for routing
+ * Sends the result to the server. The server matches it to the request by reqid and to the device
+ * by the agent connection it arrived on, so nothing else identifies the requester here.
  */
-function sendResult(action, success, data, message, sessionid, nodeid) {
+function sendResult(action, success, data, message, reqid) {
     mesh.SendCommand({
         action: 'plugin',
         plugin: 'itprofile',
@@ -135,8 +151,7 @@ function sendResult(action, success, data, message, sessionid, nodeid) {
         success: success,
         data: data,
         message: message,
-        sessionid: sessionid,
-        nodeid: nodeid
+        reqid: reqid
     });
 }
 
@@ -154,15 +169,14 @@ function sendResult(action, success, data, message, sessionid, nodeid) {
  * WMI class (e.g. no monitor EDID) doesn't blank out the rest of the
  * report; the outer try/catch is only a last-resort safety net.
  */
-function doGetInventory(sessionid, nodeid) {
+function doGetInventory(reqid) {
     if (process.platform !== 'win32') {
         sendResult(
             'inventoryError',
             false,
             null,
             'Platform not supported. Windows only.',
-            sessionid,
-            nodeid
+            reqid
         );
 
         return;
@@ -982,8 +996,7 @@ function doGetInventory(sessionid, nodeid) {
                 true,
                 data,
                 null,
-                sessionid,
-                nodeid
+                reqid
             );
         } else {
             var errorDetails = 'PowerShell Execution Failed. ';
@@ -1004,9 +1017,8 @@ function doGetInventory(sessionid, nodeid) {
                 'inventoryError',
                 false,
                 null,
-                errorDetails,
-                sessionid,
-                nodeid
+                errorDetails.substring(0, 2000),
+                reqid
             );
         }
     });

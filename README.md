@@ -16,32 +16,54 @@ It is intended for device profiling, asset documentation, and handover records. 
 2. Navigate to **My Server** -> **Plugins**.
 3. Click the **Download Plugin** button.
 4. Paste the raw URL of the `config.json` file from this repository:
-   
-    [https://raw.githubusercontent.com/Tech-Werkz/ITProfile/refs/heads/main/config.json](https://raw.githubusercontent.com/Tech-Werkz/ITProfile/refs/heads/main/config.json)
 
-6. Click **OK** to install.
-7. Make sure the plugin is enabled (Green checkmark under the "Status" column).
-8. **Important Server Restart:** You must restart the MeshCentral service to load the new UI components. Connect via SSH or terminal to your server and run:
+   [https://raw.githubusercontent.com/Tech-Werkz/ITProfile/refs/heads/main/config.json](https://raw.githubusercontent.com/Tech-Werkz/ITProfile/refs/heads/main/config.json)
 
-    systemctl restart meshcentral
-   ```text
-   meshcentral-data/plugins/ITProfile/
-   ```
+5. Click **OK** to install.
+6. Make sure the plugin is enabled (green checkmark under the "Status" column).
+7. **Restart the MeshCentral service** to load the new UI components, for example `systemctl restart meshcentral`.
+8. Open a Windows device, select the **IT Profile** tab, and choose **Scan Device** (after an administrator has granted the permissions below).
 
-9. Preserve the included directory structure:
+### Manual installation
 
-   ```text
-   ITProfile/
-   ├── config.json
-   ├── itprofile.js
-   ├── modules_meshcore/
-       └── itprofile.js
-   ```
+Copy the files to `meshcentral-data/plugins/ITProfile/` and keep the directory structure, then restart MeshCentral:
 
-10. Restart MeshCentral.
-11. Open a Windows device, select the **IT Profile** tab, and choose **Scan Device**.
+```text
+ITProfile/
+├── config.json
+├── itprofile.js
+└── modules_meshcore/
+    └── itprofile.js
+```
 
-> When updating the plugin, replace both `itprofile.js` files, restart MeshCentral, and run a new scan. The root file renders the tab; `modules_meshcore/itprofile.js` collects endpoint data.
+> When updating the plugin, replace **both** `itprofile.js` files, restart MeshCentral, hard-refresh the browser (Ctrl+F5), and run a new scan. The root file renders the tab and enforces the permissions on the server; `modules_meshcore/itprofile.js` collects endpoint data. A mixed old/new pair does not work.
+
+## Permissions (default: denied)
+
+**Nobody can use IT Profile until a MeshCentral administrator grants a permission. Every permission defaults to *denied*, including for users who could use the plugin before 1.1.0.**
+
+The plugin registers two permissions with MeshCentral's plugin permission system:
+
+| Permission | Allows |
+| --- | --- |
+| **IT Profile: View the IT Profile tab on a device** (`deviceTab`) | Open the IT Profile tab on a device. |
+| **IT Profile: Run an inventory scan** (`runScan`) | Start a scan, and view or print its result. **Also needs `deviceTab`** (from 1.1.1). |
+
+Grant them in MeshCentral's permissions dialog at the global, device group or device level. The most specific level wins (device, then device group, then global, then the default of *denied*); "inherited" falls through to the next level. A user also needs normal MeshCentral rights on the device; the plugin permission does not replace them. Full site administrators always pass, as everywhere in MeshCentral.
+
+A user without the tab permission sees a short notice in the tab. Changes apply while the tab is open (within about 10 seconds) without a page reload, and a revoked user loses the tab and any scan result on screen.
+
+### What is enforced, and what is not
+
+- **Enforced on the server, for every request:** the user is re-read from MeshCentral, the device and its device group come from MeshCentral's own records (anything the browser sends about them is ignored), and the user needs rights on the device plus the plugin permission (`deviceTab` and `runScan` for a scan).
+- **Results:** each scan gets a one-time random request id. The answer is accepted once, only from the device that was asked, only within 3 minutes, and is delivered only to the session that asked, and only if the user still has the permissions when it arrives. Browsers cannot send agent messages, and agents cannot start scans. Only one scan runs per device at a time.
+- **Enforced on the agent:** the agent runs a scan only for the request the plugin's server side builds. A plugin command that MeshCentral routes straight to the agent (`routeToNode`) and the device console command `plugin itprofile` are both refused.
+- **Enforced in the tab only:** showing the tab, hiding the scan button, and the print/export window. These run in the user's browser, so they stop normal use but are not a security boundary.
+- **Not covered by this plugin:** anything MeshCentral itself allows without going through the plugin, for example a user with MeshCentral console or run-command rights running commands on the device directly. Remove those rights in MeshCentral if that is not wanted. Someone who can open a plugin data tunnel to an agent can still make it start a scan (at most one every 5 seconds), but the result is never delivered to anyone.
+- **Failure mode:** if the permission check fails for any reason, access is denied. If this MeshCentral version has no working plugin permission API, only full site administrators can use the plugin.
+- **Known MeshCentral issue:** on MeshCentral 1.3.1 with MySQL, saved permissions may fail to load with `parent.db.getPluginPermissions is not a function` (MeshCentral issue #8307). This is a MeshCentral bug that a plugin cannot fix; until it is fixed, grants may not take effect.
+
+After updating, restart MeshCentral and hard-refresh the browser (Ctrl+F5). A cached old tab has no permission checks.
 
 ## Inventory collected
 
@@ -58,7 +80,7 @@ Each detected physical device is shown on its own row so property number, acquis
 
 ### System and network information
 
-- Windows edition/version, architecture, product key status, image date, and restore-point date
+- Windows edition/version, architecture, Windows product key (decoded from the registry; it appears in the tab and in the printout), image date, and restore-point date
 - Computer name, logged-in user, local users, IP address, subnet mask, gateway, and DNS
 - Available network interfaces shown as `WiFi`, `LAN`, or `WiFi / LAN`
 - USB storage policy and installed software checklist
@@ -82,6 +104,8 @@ If a scan fails or returns incomplete information:
 2. Restart MeshCentral after any plugin update.
 3. Run `itprofile-debug.ps1` locally on the affected Windows endpoint as an administrator. It is a readable diagnostic version of the endpoint collection script and shows PowerShell errors directly.
 4. Check that CIM/WMI queries such as `Get-CimInstance Win32_PhysicalMemory` and `Get-PhysicalDisk` work on the endpoint.
+
+If someone is refused unexpectedly, look for the `IT Profile: refused ...` lines in the MeshCentral server console (each reason is logged once a minute per user and device), and send them along when asking for help. Scan starts are logged too (`IT Profile: scan started by ...`).
 
 ## License
 
