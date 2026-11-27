@@ -51,7 +51,7 @@ The plugin registers two permissions with MeshCentral's plugin permission system
 
 Grant them in MeshCentral's permissions dialog at the global, device group or device level. The most specific level wins (device, then device group, then global, then the default of *denied*); "inherited" falls through to the next level. A user also needs normal MeshCentral rights on the device; the plugin permission does not replace them. Full site administrators always pass, as everywhere in MeshCentral.
 
-A user without the tab permission sees a short notice in the tab. Changes apply while the tab is open (within about 10 seconds) without a page reload, and a revoked user loses the tab and any scan result on screen.
+A user without the tab permission does not see the IT Profile tab at all: it is never added to the device page, and the **Plugins** entry in the device top bar stays hidden unless another plugin adds a tab. The tab appears once the server confirms the permission (usually within a second of opening the device). Changes apply while a Windows device is open (within about 10 seconds, about 30 seconds after a refusal) without a page reload: a newly granted user gets the tab, and a revoked user loses the tab and any scan result on screen.
 
 ### What is enforced, and what is not
 

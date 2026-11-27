@@ -1,3 +1,17 @@
+## 1.1.2
+
+### Changed
+
+- **The IT Profile tab is hidden from users who do not have the `deviceTab` permission.** It is not added to the device page at all (no "no permission" notice), and the **Plugins** entry in the device top bar stays hidden unless another plugin adds a tab. The tab appears when the server confirms the permission, usually within a second of opening the device, and is removed again, with any scan result on screen, if the permission is revoked while the page is open. If another plugin's tab is present it takes over; if IT Profile was the last tab, the empty Plugins view is left.
+- Permission re-checks now run only while a Windows device is open in a visible browser tab: every 10 seconds, and every 30 seconds after a refusal.
+- Access checks are throttled per session and per device, so switching quickly between two devices answers both.
+
+### Removed
+
+- The in-tab "no permission" notice and its "Check again" link.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
 ## 1.1.1
 
 ### Security: closing ways around the permission check

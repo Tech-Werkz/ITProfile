@@ -10,7 +10,7 @@ module.exports.itprofile = function (parent) {
     // Functions exposed to the frontend browser. MeshCentral serializes each one with toString(), so they must be
     // self-contained: no closure variables, only pluginHandler.itprofile.* and browser globals.
     obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable',
-        'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'recheckAccess', 'accessGate', 'onAccess', 'applyPermissions'];
+        'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'removeTab', 'onAccess', 'applyPermissions'];
 
     obj.server_startup = function () {
         obj._permsRegistered = obj.registerPermissions();
@@ -27,16 +27,32 @@ module.exports.itprofile = function (parent) {
         if (typeof currentNode === 'undefined' || currentNode == null) return;
         if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
 
-        pluginHandler.registerPluginTab({ tabTitle: 'IT Profile', tabId: 'pluginItProfile' });
-
-        // Permission gate: the server decides what this user may do on this device. Nothing is drawn until it has answered.
+        // Permission gate: the server decides what this user may do on this device (the answer arrives in onAccess).
+        // Without the tab permission the tab is never registered, so the user does not see it at all.
         var ph = pluginHandler.itprofile;
         ph.requestAccess();
-        // Re-check while the tab is in use so a grant or revoke applies without a page reload (throttled in requestAccess).
+        // Keep asking while a Windows device is open so a grant or revoke applies without a page reload:
+        // every 10 s, every 30 s once the server has said no (throttled again in requestAccess).
         if (!ph._accessTimer) ph._accessTimer = setInterval(function () {
-            try { if (!document.hidden && document.getElementById('pluginItProfile')) ph.requestAccess(); } catch (e) { }
+            try {
+                if (document.hidden || typeof currentNode === 'undefined' || currentNode == null) return;
+                if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
+                var known = ph.access, denied = (known != null && known.nodeid == currentNode._id && known.allowed.deviceTab !== true);
+                if (denied && ((ph._idle = (ph._idle || 0) + 1) % 3) !== 0) return;
+                ph.requestAccess();
+            } catch (e) { }
         }, 10000);
-        if (!ph.accessGate()) return;
+        if (!ph.elCan('deviceTab')) return;
+
+        var fresh = !document.getElementById('pluginItProfile');
+        pluginHandler.registerPluginTab({ tabTitle: 'IT Profile', tabId: 'pluginItProfile' });
+        if (fresh) {
+            // The answer usually arrives after MeshCentral built the tab bar, so show our tab the way MeshCentral would have.
+            var span = document.getElementById('p19ph-pluginItProfile'), page = document.getElementById('pluginItProfile');
+            var last = (typeof getstore === 'function') ? getstore('_curPluginPage', null) : null;
+            if (span && last === 'pluginItProfile') pluginHandler.callPluginPage('pluginItProfile', span);
+            else if (span && page && !span.classList.contains('on')) page.style.display = 'none';
+        }
         if (document.getElementById('itprofRoot')) { ph.applyPermissions(); return; }   // already built: leave it alone
 
         var today = new Date().toISOString().slice(0, 10);
@@ -487,27 +503,18 @@ module.exports.itprofile = function (parent) {
         meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'checkAccess', nodeid: currentNode._id });
     };
 
-    obj.recheckAccess = function () {
-        var ph = pluginHandler.itprofile;
-        ph._accessAsked = null; ph.access = null; ph.accessGate();
-        return false;
-    };
-
-    obj.accessGate = function () {                            // true when the tab may be drawn; otherwise draws a notice
-        var ph = pluginHandler.itprofile;
-        var tab = document.getElementById('pluginItProfile');
-        if (!tab) return false;
-        var a = ph.access, known = (a != null && typeof currentNode != 'undefined' && currentNode != null && a.nodeid == currentNode._id);
-        if (known && a.allowed.deviceTab === true) { if (document.getElementById('itprofNotice')) tab.innerHTML = ''; return true; }
-        var key = known ? 'denied' : 'checking';
-        var cur = document.getElementById('itprofNotice');
-        if (!cur || cur.getAttribute('data-k') != key) {
-            tab.innerHTML = ('<div id=itprofNotice data-k=' + key + ' style="padding:18px 14px;opacity:.85">' +
-                (known ? 'You do not have permission to use this plugin for this device. Ask a MeshCentral administrator to grant it in the permissions dialog. <a href=# onclick="return pluginHandler.itprofile.recheckAccess()">Check again</a>'
-                       : 'Checking permissions&hellip;') + '</div>');
+    obj.removeTab = function () {                             // take the tab, and anything on screen in it, out of the page
+        var span = document.getElementById('p19ph-pluginItProfile'), page = document.getElementById('pluginItProfile');
+        var wasActive = (span != null && span.classList.contains('on'));
+        if (span && span.parentNode) span.parentNode.removeChild(span);
+        if (page && page.parentNode) page.parentNode.removeChild(page);
+        var left = document.querySelectorAll('#p19headers span');
+        if (left.length === 0) {                              // no plugin tab is left: hide "Plugins" and leave its (now empty) view
+            QV('MainDevPlugins', false);
+            if (typeof xxcurrentView !== 'undefined' && xxcurrentView === 19) go(10);
+        } else if (wasActive) {
+            pluginHandler.callPluginPage(left[0].id.replace('p19ph-', ''), left[0]);
         }
-        if (!known) ph.requestAccess();
-        return false;
     };
 
     obj.applyPermissions = function () {                      // hide what this user may not use (tab already built)
@@ -523,12 +530,11 @@ module.exports.itprofile = function (parent) {
         if (message == null || message.allowed == null || typeof message.allowed != 'object') return;
         ph.access = { nodeid: message.nodeid, allowed: message.allowed };
         if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != message.nodeid) return;
-        var same = prev != null && prev.nodeid == ph.access.nodeid && JSON.stringify(prev.allowed) == JSON.stringify(ph.access.allowed);
-        if (same && (document.getElementById('itprofRoot') || document.getElementById('itprofNotice'))) return;          // unchanged: leave the tab alone
-        // changed: drop the tab and any cached scan data, then rebuild with only what is allowed
-        var tabEl = document.getElementById('pluginItProfile');
-        if (document.getElementById('itprofRoot') && tabEl) tabEl.innerHTML = '';
+        var same = prev != null && prev.nodeid == message.nodeid && JSON.stringify(prev.allowed) == JSON.stringify(message.allowed);
+        if (same) return;                                     // unchanged: leave the tab alone
+        // changed: drop the tab and any cached scan data, then bring the tab back only if the tab permission is granted
         ph._lastScan = null;
+        ph.removeTab();
         ph.onDeviceRefreshEnd();
     };
 
@@ -726,9 +732,9 @@ module.exports.itprofile = function (parent) {
         var nodeid = command.nodeid, ws = session.ws, user = session.user;
         if (!obj.validNodeId(nodeid)) return;
         if (command.pluginaction === 'checkAccess') {
-            var now = Date.now();
-            if (ws._itprofileCheck != null && (now - ws._itprofileCheck) < 2000) return;    // per-session throttle
-            ws._itprofileCheck = now;
+            var now = Date.now(), prev = ws._itprofileCheck;
+            if (prev != null && prev.nodeid === nodeid && (now - prev.t) < 2000) return;   // throttle: same session, same device
+            ws._itprofileCheck = { nodeid: nodeid, t: now };
             obj.authorize(user, nodeid).then(function (r) { obj.sendAccess(ws, nodeid, r.allowed); });
             return;
         }
