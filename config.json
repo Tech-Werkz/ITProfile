@@ -2,7 +2,7 @@
   "name": "IT Profile",
   "shortName": "itprofile",
   "version": "1.1.2",
-  "author": "HenryTech",
+  "author": "Tech-Werkz",
   "description": "IT Inventory plugin.",
   "hasAdminPanel": false,
   "homepage": "https://github.com/Tech-Werkz/ITProfile",
@@ -14,5 +14,5 @@
     "url": "https://github.com/Tech-Werkz/ITProfile.git"
   },
   "versionHistoryUrl": "https://api.github.com/repos/Tech-Werkz/ITProfile/tags",
-  "meshCentralCompat": ">=1.1.54"
+  "meshCentralCompat": ">=1.3.1"
 }
