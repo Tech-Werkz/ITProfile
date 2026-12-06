@@ -1,3 +1,15 @@
+## 1.1.3
+
+### Changed
+
+- **The scan result now stays on screen until the browser page is refreshed.** MeshCentral rebuilds the plugin tab bar on every device refresh, which used to wipe the whole tab and the result with it. The tab is now kept in memory for each device (the ten most recent) and put back after every refresh, together with everything typed into it: record details, hardware property numbers, costs, sign-off names and edits. Opening another device and coming back shows the earlier result. It is dropped when the permission is revoked or changed, and a new scan replaces it.
+- **Compact header.** The title, Scan Device, Print / Export Form and the status now share one row, and the record details (date, control no., name of user, dept./branch) are one short row. The result area was capped at 250 px; it now uses the rest of the window height (never less than 240 px) and follows window resizes.
+- **Edit buttons on the System Information and Software Applications Installed headers.** The pencil turns the values into inputs (for software: a checkbox and a version/note per application). The check button saves, the cross cancels; Enter saves and Escape cancels. Edited values are underlined, and hovering shows what was scanned. Hardware specifications are still click-to-edit as before. The "All detected installed programs" list stays read-only.
+- **Print / Export uses what is on screen.** System Information and the software checklist are printed from the (edited) data instead of the scanned data, anything still being edited is included, and the Sign-off names typed in the tab are now printed (they were left out before). The duplicated section headings in the printout are gone.
+- Permission answers are kept per device and are trusted for 60 seconds; coming back to the browser tab asks the server at once.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
 ## 1.1.2
 
 ### Changed

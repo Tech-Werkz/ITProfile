@@ -6,7 +6,7 @@ It is intended for device profiling, asset documentation, and handover records. 
 
 ## Requirements
 
-- MeshCentral `>= 1.1.54`
+- MeshCentral `>= 1.3.1`
 - Windows endpoints managed by the MeshCentral agent
 - PowerShell and Windows CIM/WMI available on the endpoint
 
@@ -37,6 +37,13 @@ ITProfile/
 ```
 
 > When updating the plugin, replace **both** `itprofile.js` files, restart MeshCentral, hard-refresh the browser (Ctrl+F5), and run a new scan. The root file renders the tab and enforces the permissions on the server; `modules_meshcore/itprofile.js` collects endpoint data. A mixed old/new pair does not work.
+
+## Using the IT Profile tab
+
+- **Scan Device** collects the inventory. The result stays on screen until you refresh the browser page: it survives MeshCentral's own device refreshes and switching to another device and back (the ten most recent devices are kept). It is dropped if your permission is taken away, and a new scan replaces it.
+- **Edit.** The pencil next to **System Information** and **Software Applications Installed** makes those values editable. Use the check button (or Enter) to save and the cross (or Escape) to cancel. Edited values are underlined; hover to see the scanned value. Hardware specifications are edited by clicking them. The long "All detected installed programs" list is read-only.
+- **Print / Export Form** prints what is on screen, including your edits, the record details and the sign-off names.
+- Nothing you type or edit is sent to the server or stored; it lives in the browser page until it is refreshed.
 
 ## Permissions (default: denied)
 

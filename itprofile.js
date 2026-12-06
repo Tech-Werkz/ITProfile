@@ -10,7 +10,8 @@ module.exports.itprofile = function (parent) {
     // Functions exposed to the frontend browser. MeshCentral serializes each one with toString(), so they must be
     // self-contained: no closure variables, only pluginHandler.itprofile.* and browser globals.
     obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable',
-        'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'removeTab', 'onAccess', 'applyPermissions'];
+        'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'removeTab', 'onAccess', 'applyPermissions',
+        'fitResults', 'renderEditable', 'commitEdit'];
 
     obj.server_startup = function () {
         obj._permsRegistered = obj.registerPermissions();
@@ -37,7 +38,8 @@ module.exports.itprofile = function (parent) {
             try {
                 if (document.hidden || typeof currentNode === 'undefined' || currentNode == null) return;
                 if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
-                var known = ph.access, denied = (known != null && known.nodeid == currentNode._id && known.allowed.deviceTab !== true);
+                var known = ph._acc ? ph._acc[currentNode._id] : null, denied = (known != null && known.allowed.deviceTab !== true);
+                ph.fitResults();
                 if (denied && ((ph._idle = (ph._idle || 0) + 1) % 3) !== 0) return;
                 ph.requestAccess();
             } catch (e) { }
@@ -48,43 +50,57 @@ module.exports.itprofile = function (parent) {
         pluginHandler.registerPluginTab({ tabTitle: 'IT Profile', tabId: 'pluginItProfile' });
         if (fresh) {
             // The answer usually arrives after MeshCentral built the tab bar, so show our tab the way MeshCentral would have.
-            var span = document.getElementById('p19ph-pluginItProfile'), page = document.getElementById('pluginItProfile');
+            var span = document.getElementById('p19ph-pluginItProfile'), pg = document.getElementById('pluginItProfile');
             var last = (typeof getstore === 'function') ? getstore('_curPluginPage', null) : null;
             if (span && last === 'pluginItProfile') pluginHandler.callPluginPage('pluginItProfile', span);
-            else if (span && page && !span.classList.contains('on')) page.style.display = 'none';
+            else if (span && pg && !span.classList.contains('on')) pg.style.display = 'none';
         }
-        if (document.getElementById('itprofRoot')) { ph.applyPermissions(); return; }   // already built: leave it alone
+
+        // MeshCentral clears and rebuilds the whole tab bar on every device refresh, which used to wipe the result.
+        // The tab's page is therefore kept in memory per device (results, edits and typed fields included) and put
+        // back here. It lasts until the browser page is refreshed, or until the permission is taken away.
+        ph._roots = ph._roots || {};
+        var page = document.getElementById('pluginItProfile'), live = document.getElementById('itprofRoot'), kept = ph._roots[currentNode._id];
+        if (!page) return;
+        if (live && live === kept) { ph.applyPermissions(); ph.fitResults(); return; }     // still on screen
+        page.innerHTML = '';
+        if (kept) { page.appendChild(kept); ph.applyPermissions(); ph.fitResults(); return; }
 
         var today = new Date().toISOString().slice(0, 10);
+        var fieldStyle = 'font-size:12px; padding:1px 4px; box-sizing:border-box;';
 
         var html = ''
-            + '<div style="padding:12px;" id="itprofRoot">'
-            + '  <div style="font-size:18px;font-weight:bold;margin-bottom:10px;">IT Inventory Profile</div>'
-            + '  <div id="itprofStatus" style="margin-bottom:10px; opacity:0.7;">Ready.</div>'
-            + '  <div style="margin-bottom:15px;">'
-            + '    <button id="itprofRefreshBtn" class="btn btn-primary">Scan Device</button> '
-            + '    <button id="itprofPrintBtn" class="btn btn-default" disabled>Print / Export Form</button>'
+            + '<div style="padding:6px 10px;" id="itprofRoot">'
+            + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
+            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile</span>'
+            + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
+            + '    <button id="itprofPrintBtn" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
+            + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
             + '  </div>'
-            + '  <div style="margin-bottom:12px; font-size:14px; background: rgba(128,128,128,0.1); padding:12px; border-radius:5px; border:1px solid rgba(128,128,128,0.2);">'
-            + '    <div style="font-weight:bold; margin-bottom:8px;">Record Details (manual)</div>'
-            + '    <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px;">'
-            + '      <div>Date of Profiling: <input type="date" id="itprofDate" value="' + today + '" style="width:100%;"></div>'
-            + '      <div>Control No.: <input type="text" id="itprofControlNo" style="width:100%;"></div>'
-            + '      <div>Name of User: <input type="text" id="itprofUserName" style="width:100%;"></div>'
-            + '      <div>Dept./Branch: <input type="text" id="itprofDept" style="width:100%;"></div>'
-            + '    </div>'
+            + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; margin-bottom:6px; font-size:12px; background: rgba(128,128,128,0.1); padding:4px 8px; border-radius:4px; border:1px solid rgba(128,128,128,0.2);">'
+            + '    <b>Record details (manual)</b>'
+            + '    <label>Date of Profiling <input type="date" id="itprofDate" value="' + today + '" style="width:125px; ' + fieldStyle + '"></label>'
+            + '    <label>Control No. <input type="text" id="itprofControlNo" style="width:100px; ' + fieldStyle + '"></label>'
+            + '    <label>Name of User <input type="text" id="itprofUserName" style="width:150px; ' + fieldStyle + '"></label>'
+            + '    <label>Dept./Branch <input type="text" id="itprofDept" style="width:130px; ' + fieldStyle + '"></label>'
             + '  </div>'
-            + '  <div id="itprofSummary" style="margin-bottom:12px; font-size:13px; line-height:1.5; max-height:250px; overflow-y:auto; overflow-x:hidden;"></div>'
+            + '  <div id="itprofSummary" style="font-size:13px; line-height:1.4; overflow-y:auto; overflow-x:hidden;"></div>'
             + '</div>';
 
         QA('pluginItProfile', html);
+        ph._roots[currentNode._id] = document.getElementById('itprofRoot');
+        var ids = Object.keys(ph._roots);
+        if (ids.length > 10) delete ph._roots[ids[0]];                                     // keep the ten most recent devices
         ph.applyPermissions();
+        ph.fitResults();
 
-        // One delegated handler for the Scan Device button (the tab is re-rendered by MeshCentral from time to time).
+        // One set of page-wide handlers (the tab itself is rebuilt by MeshCentral from time to time).
         if (!document._itprofileScanHandler) {
             document._itprofileScanHandler = true;
             document.addEventListener('click', function (event) {
                 var btn = event ? event.target : null;
+                // switching tabs shows our page: size the result area once it is visible
+                if (btn && btn.closest && btn.closest('#p19headers')) setTimeout(function () { try { pluginHandler.itprofile.fitResults(); } catch (e) { } }, 50);
                 while (btn && btn !== document && btn.id !== 'itprofRefreshBtn') btn = btn.parentNode;
                 if (!btn || btn === document) return;
                 event.preventDefault();
@@ -107,6 +123,11 @@ module.exports.itprofile = function (parent) {
                     return;
                 }
                 setTimeout(function () { try { pluginHandler.itprofile.applyPermissions(); } catch (e) { } }, 180000);
+            }, false);
+            window.addEventListener('resize', function () { try { pluginHandler.itprofile.fitResults(); } catch (e) { } }, false);
+            // coming back to the browser tab: ask at once, so a revoke is noticed without waiting for the next poll
+            document.addEventListener('visibilitychange', function () {
+                try { if (!document.hidden) { pluginHandler.itprofile._accessAsked = null; pluginHandler.itprofile.requestAccess(); } } catch (e) { }
             }, false);
         }
     };
@@ -259,6 +280,7 @@ module.exports.itprofile = function (parent) {
             + '</tr></thead><tbody>' + hwRowsHtml + '</tbody></table>';
 
         // ---- System Information ----
+        function str(x) { return (x == null) ? '' : String(x); }
         var localUsersStr = '';
         if (d.localUsers) {
             var uParts = [];
@@ -268,44 +290,39 @@ module.exports.itprofile = function (parent) {
             localUsersStr = uParts.join(', ');
         }
 
+        // Plain (unescaped) values: they are escaped where they are drawn, and the edit buttons work on these.
         var sysInfoPairs = [
-            ['Built Category', esc(d.builtCategory)],
-            ['Processor Type', esc(d.processorType)],
-            ['Operative System', esc(d.operatingSystem) + ' (' + esc(d.osVersion) + ')'],
-            ['Product Key', esc(d.productKey)],
-            ['Connection', esc(d.connectionType)],
-            ['System Type', esc(d.systemType)],
-            ['IPv4 Address', esc(d.ipv4Address)],
-            ['Computer Name', esc(d.computerName)],
-            ['Subnet Mask', esc(d.subnetMask)],
-            ['Login Name', esc(d.loginName)],
-            ['Default Gateway', esc(d.defaultGateway)],
-            ['User Accounts', esc(localUsersStr)],
-            ['Preferred DNS', esc(d.preferredDNS)],
-            ['Windows Image Date', esc(d.windowsImageDate)],
-            ['USB Storage', esc(d.usbStorage)],
-            ['Windows Restore Point Date', esc(d.restorePointDate) || 'None found']
+            ['Built Category', str(d.builtCategory)],
+            ['Processor Type', str(d.processorType)],
+            ['Operative System', str(d.operatingSystem) + ' (' + str(d.osVersion) + ')'],
+            ['Product Key', str(d.productKey)],
+            ['Connection', str(d.connectionType)],
+            ['System Type', str(d.systemType)],
+            ['IPv4 Address', str(d.ipv4Address)],
+            ['Computer Name', str(d.computerName)],
+            ['Subnet Mask', str(d.subnetMask)],
+            ['Login Name', str(d.loginName)],
+            ['Default Gateway', str(d.defaultGateway)],
+            ['User Accounts', str(localUsersStr)],
+            ['Preferred DNS', str(d.preferredDNS)],
+            ['Windows Image Date', str(d.windowsImageDate)],
+            ['USB Storage', str(d.usbStorage)],
+            ['Windows Restore Point Date', str(d.restorePointDate) || 'None found']
         ];
-
-        var sysInfoHtml = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px 16px;">';
+        var sysModel = [];
         for (var sp = 0; sp < sysInfoPairs.length; sp++) {
-            sysInfoHtml += '<div><b>' + sysInfoPairs[sp][0] + ':</b> ' + (sysInfoPairs[sp][1] || '<i style="opacity:0.6;">Not available</i>') + '</div>';
+            sysModel.push({ k: sysInfoPairs[sp][0], v: sysInfoPairs[sp][1], o: sysInfoPairs[sp][1] });
         }
-        sysInfoHtml += '</div>';
 
         // ---- Software checklist ----
-        var checklistHtml = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:2px 12px;">';
+        var swModel = [];
         if (d.installedSoftwareChecklist) {
             var keys = Object.keys(d.installedSoftwareChecklist);
             for (var ck = 0; ck < keys.length; ck++) {
                 var found = d.installedSoftwareChecklist[keys[ck]];
-                checklistHtml += '<div>'
-                    + '<input type="checkbox" ' + (found ? 'checked' : '') + ' disabled> '
-                    + esc(keys[ck]) + (found ? (' <span style="opacity:0.6;">(' + esc(found) + ')</span>') : '')
-                    + '</div>';
+                swModel.push({ name: keys[ck], on: !!found, v: found ? String(found) : '', oOn: !!found, oV: found ? String(found) : '' });
             }
         }
-        checklistHtml += '</div>';
 
         var allSoftwareHtml = '<details class="itprofAllSoftware" style="margin-top:8px;"><summary style="cursor:pointer;">All detected installed programs (' + (d.installedSoftwareAll ? d.installedSoftwareAll.length : 0) + ')</summary>'
             + '<div class="itprofAllSoftwareList" style="max-height:180px; overflow-y:auto; font-size:12px; margin-top:6px;">';
@@ -318,32 +335,61 @@ module.exports.itprofile = function (parent) {
         allSoftwareHtml += '</div></details>';
 
         // ---- Sign-off (always manual) ----
-        var signoffHtml = '<div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px; margin-top:8px;">'
-            + '<div>Profiled by: <input type="text" style="width:100%;" placeholder="Technician in-charge"></div>'
-            + '<div>Accepted by: <input type="text" style="width:100%;" placeholder="User / Accountable Person"></div>'
-            + '<div>Evaluated by: <input type="text" style="width:100%;" placeholder="InfoSec Team"></div>'
+        var soStyle = 'width:100%; font-size:12px; padding:1px 4px; box-sizing:border-box;';
+        var signoffHtml = '<div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px;">'
+            + '<div>Profiled by: <input type="text" id="itprofSignProfiled" style="' + soStyle + '" placeholder="Technician in-charge"></div>'
+            + '<div>Accepted by: <input type="text" id="itprofSignAccepted" style="' + soStyle + '" placeholder="User / Accountable Person"></div>'
+            + '<div>Evaluated by: <input type="text" id="itprofSignEvaluated" style="' + soStyle + '" placeholder="InfoSec Team"></div>'
             + '</div>';
 
-        var sectionStyle = 'margin-bottom:12px; background: rgba(128,128,128,0.1); padding:12px; border-radius:5px; border:1px solid rgba(128,128,128,0.2);';
+        var sectionStyle = 'margin-bottom:8px; background: rgba(128,128,128,0.1); padding:8px 10px; border-radius:5px; border:1px solid rgba(128,128,128,0.2);';
+        var titleStyle = 'display:flex; align-items:center; gap:4px; font-weight:bold; margin-bottom:6px;';
+        // header with room for the edit buttons (drawn by renderEditable)
+        function editableTitle(title, sec) {
+            return '<div style="' + titleStyle + '"><span>' + title + '</span><span data-btns="' + sec + '" style="display:inline-flex; gap:2px;"></span></div>';
+        }
 
         var summaryHtml = ''
-            + '<div style="' + sectionStyle + '"><div style="font-weight:bold; margin-bottom:8px;">Computer Hardware Information</div>' + hwTableHtml + '</div>'
-            + '<div style="' + sectionStyle + '"><div style="font-weight:bold; margin-bottom:8px;">System Information</div>' + sysInfoHtml + '</div>'
-            + '<div style="' + sectionStyle + '"><div style="font-weight:bold; margin-bottom:8px;">Software Applications Installed</div>' + checklistHtml + allSoftwareHtml + '</div>'
-            + '<div style="' + sectionStyle + '"><div style="font-weight:bold; margin-bottom:8px;">Sign-off</div>' + signoffHtml + '</div>'
-            + '<div style="margin-top:10px; opacity:0.6; font-size:12px; text-align:right;"><i>Scanned at: ' + esc(d.collectedAt) + '</i></div>';
+            + '<div style="' + sectionStyle + '"><div style="' + titleStyle + '">Computer Hardware Information</div>' + hwTableHtml + '</div>'
+            + '<div style="' + sectionStyle + '">' + editableTitle('System Information', 'sys') + '<div data-body="sys"></div></div>'
+            + '<div style="' + sectionStyle + '">' + editableTitle('Software Applications Installed', 'sw') + '<div data-body="sw"></div>' + allSoftwareHtml + '</div>'
+            + '<div style="' + sectionStyle + '"><div style="' + titleStyle + '">Sign-off</div>' + signoffHtml + '</div>'
+            + '<div style="margin-top:6px; opacity:0.6; font-size:12px; text-align:right;"><i>Scanned at: ' + esc(d.collectedAt) + '</i></div>';
 
         if (summaryEl) summaryEl.innerHTML = summaryHtml;
+
+        // The data and the edits live on the tab's root element, which is kept across MeshCentral's tab-bar rebuilds.
+        var rootEl = document.getElementById('itprofRoot');
+        if (rootEl) {
+            rootEl._itp = { d: d, sys: sysModel, sw: swModel, editing: { sys: false, sw: false } };
+            ph.renderEditable(rootEl, 'sys', false);
+            ph.renderEditable(rootEl, 'sw', false);
+        }
 
         var pBtn = document.getElementById('itprofPrintBtn');
         if (pBtn) {
             pBtn.disabled = false;
-            pBtn.onclick = function () { pluginHandler.itprofile.buildPrintable(d); };
+            pBtn.onclick = function () { pluginHandler.itprofile.buildPrintable(); };
         }
 
         if (summaryEl) {
             summaryEl.onclick = function (event) {
                 var target = event ? (event.target || event.srcElement) : null;
+                var ph2 = pluginHandler.itprofile;
+
+                // edit / save / cancel buttons in the section headers
+                var editBtn = (target && target.closest) ? target.closest('button[data-act]') : null;
+                if (editBtn) {
+                    if (event.preventDefault) event.preventDefault();
+                    var holder = document.getElementById('itprofRoot');
+                    if (!ph2.elCan('deviceTab') || !ph2.elCan('runScan') || !holder || !holder._itp) return;
+                    var section = editBtn.getAttribute('data-sec'), act = editBtn.getAttribute('data-act');
+                    if (section !== 'sys' && section !== 'sw') return;
+                    if (act === 'edit') { holder._itp.editing[section] = true; ph2.renderEditable(holder, section, true); }
+                    else if (act === 'save' || act === 'cancel') { ph2.commitEdit(holder, section, act === 'save'); }
+                    return;
+                }
+
                 if (!target || target.className !== 'itprofEditableSpec') return;
 
                 var oldValue = target.textContent || target.innerText || '';
@@ -385,17 +431,34 @@ module.exports.itprofile = function (parent) {
                 editor.focus();
                 if (editor.select) editor.select();
             };
+
+            // Enter saves and Escape cancels while a section header's editor is open
+            summaryEl.onkeydown = function (event) {
+                var t = event ? event.target : null, ph2 = pluginHandler.itprofile;
+                if (!t || !t.closest || !(event.key === 'Enter' || event.key === 'Escape')) return;
+                var body = t.closest('[data-body]');
+                var holder = document.getElementById('itprofRoot');
+                if (!body || !holder || !holder._itp || t.tagName !== 'INPUT' || t.type === 'checkbox') return;
+                var section = body.getAttribute('data-body');
+                if (!holder._itp.editing[section] || !ph2.elCan('runScan')) return;
+                if (event.preventDefault) event.preventDefault();
+                ph2.commitEdit(holder, section, event.key === 'Enter');
+            };
         }
 
-        pluginHandler.itprofile._lastScan = d;
+        ph.fitResults();
     };
 
 
-    obj.buildPrintable = function (dOverride) {
+    obj.buildPrintable = function () {
         var ph = pluginHandler.itprofile, esc = ph.esc;
         if (!ph.elCan('deviceTab') || !ph.elCan('runScan')) return;
-        var d = dOverride || ph._lastScan;
-        if (!d) return;
+        var root = document.getElementById('itprofRoot'), m = root ? root._itp : null;
+        if (!m) return;
+        // whatever is still being edited becomes part of the printout
+        ph.commitEdit(root, 'sys', true);
+        ph.commitEdit(root, 'sw', true);
+        var d = m.d;
 
         function val(id) {
             var el = document.getElementById(id);
@@ -417,6 +480,20 @@ module.exports.itprofile = function (parent) {
         var w = window.open('', '_blank');
         if (!w) return;
 
+        // System Information and the software checklist are printed from the data, so edits are included.
+        var sysPrintHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px;">';
+        for (var sIdx = 0; sIdx < m.sys.length; sIdx++) {
+            sysPrintHtml += '<div><b>' + esc(m.sys[sIdx].k) + ':</b> ' + (m.sys[sIdx].v ? esc(m.sys[sIdx].v) : '<i>Not available</i>') + '</div>';
+        }
+        sysPrintHtml += '</div>';
+
+        var softwareChecklistHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:2px 12px;">';
+        for (var wIdx = 0; wIdx < m.sw.length; wIdx++) {
+            var item = m.sw[wIdx];
+            softwareChecklistHtml += '<div>' + (item.on ? '&#9745;' : '&#9744;') + ' ' + esc(item.name) + (item.on && item.v ? (' <span style="opacity:0.6;">(' + esc(item.v) + ')</span>') : '') + '</div>';
+        }
+        softwareChecklistHtml += '</div>';
+
         var allSoftwarePrintHtml = '<div style="font-size:12px; margin-top:6px;"><b>All detected installed programs (' + (d.installedSoftwareAll ? d.installedSoftwareAll.length : 0) + ')</b>';
         if (d.installedSoftwareAll) {
             for (var asPrintIdx = 0; asPrintIdx < d.installedSoftwareAll.length; asPrintIdx++) {
@@ -426,17 +503,7 @@ module.exports.itprofile = function (parent) {
         }
         allSoftwarePrintHtml += '</div>';
 
-        var softwareChecklistHtml = '';
-        if (d.installedSoftwareChecklist) {
-            var printChecklistKeys = Object.keys(d.installedSoftwareChecklist);
-            softwareChecklistHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:2px 12px;">';
-            for (var printCk = 0; printCk < printChecklistKeys.length; printCk++) {
-                var printChecklistName = printChecklistKeys[printCk];
-                var printFound = d.installedSoftwareChecklist[printChecklistName];
-                softwareChecklistHtml += '<div>' + (printFound ? '&#9745;' : '&#9744;') + ' ' + esc(printChecklistName) + (printFound ? (' <span style="opacity:0.6;">(' + esc(printFound) + ')</span>') : '') + '</div>';
-            }
-            softwareChecklistHtml += '</div>';
-        }
+        var signoffPrintHtml = '<table><tr><td><b>Profiled by:</b> ' + val('itprofSignProfiled') + '</td><td><b>Accepted by:</b> ' + val('itprofSignAccepted') + '</td><td><b>Evaluated by:</b> ' + val('itprofSignEvaluated') + '</td></tr></table>';
 
         var printHtml = '<!DOCTYPE html><html><head><title>IT Inventory Profile - ' + esc(d.computerName) + '</title>'
             + '<style>body{font-family:Arial,sans-serif;font-size:12px;margin:24px;} table{width:100%;border-collapse:collapse;margin-bottom:16px;} '
@@ -447,9 +514,9 @@ module.exports.itprofile = function (parent) {
             + '<h2>Computer Hardware Information</h2>'
             + '<table><thead><tr><th>Component</th><th>Specifications</th><th>Property No./Serial</th><th>Acquisition Date</th><th>Acquisition Cost</th></tr></thead>'
             + '<tbody>' + hwRowsPrintHtml + '</tbody></table>'
-            + '<h2>System Information</h2>' + document.getElementById('itprofSummary').children[1].innerHTML
+            + '<h2>System Information</h2>' + sysPrintHtml
             + '<h2>Software Applications Installed</h2>' + softwareChecklistHtml + allSoftwarePrintHtml
-            + '<h2>Sign-off</h2>' + document.getElementById('itprofSummary').children[3].innerHTML
+            + '<h2>Sign-off</h2>' + signoffPrintHtml
             + '<script>window.onload = function(){ window.print(); };<\/script>'
             + '</body></html>';
 
@@ -489,9 +556,11 @@ module.exports.itprofile = function (parent) {
         return (msg != null && typeof currentNode != 'undefined' && currentNode != null && msg.nodeid === currentNode._id);
     };
 
-    obj.elCan = function (key) {                              // true only when the server said yes for THIS device
-        var a = pluginHandler.itprofile.access;
-        return (a != null && typeof currentNode != 'undefined' && currentNode != null && a.nodeid == currentNode._id && a.allowed[key] === true);
+    obj.elCan = function (key) {                              // true only when the server said yes for THIS device, recently
+        var ph = pluginHandler.itprofile;
+        if (typeof currentNode == 'undefined' || currentNode == null || ph._acc == null) return false;
+        var a = ph._acc[currentNode._id];
+        return (a != null && (Date.now() - a.t) < 60000 && a.allowed[key] === true);
     };
 
     obj.requestAccess = function () {                         // one request per device and 5 s
@@ -522,19 +591,102 @@ module.exports.itprofile = function (parent) {
         var b = document.getElementById('itprofRefreshBtn');
         if (b) { b.disabled = !can; b.style.display = can ? '' : 'none'; }
         var st = document.getElementById('itprofStatus');
-        if (!can && st) st.innerHTML = 'You can view this tab, but you do not have permission to run scans on this device.';
+        if (st) {
+            if (!can) { st.innerHTML = 'You can view this tab, but you do not have permission to run scans on this device.'; st.setAttribute('data-perm', '1'); }
+            else if (st.getAttribute('data-perm')) { st.innerHTML = 'Ready.'; st.removeAttribute('data-perm'); }
+        }
+    };
+
+    obj.fitResults = function () {                            // let the result area use the room that is left in the window
+        var el = document.getElementById('itprofSummary');
+        if (!el || typeof window == 'undefined') return;
+        var top = el.getBoundingClientRect().top, room = Math.floor(window.innerHeight - top - 12);
+        el.style.maxHeight = Math.max(room, 240) + 'px';
+    };
+
+    // Draws a section's header buttons and body. Sections: 'sys' (System Information), 'sw' (Software checklist).
+    // editing = false: values as text; true: inputs, with save and cancel buttons.
+    obj.renderEditable = function (root, sec, editing) {
+        var ph = pluginHandler.itprofile, esc = ph.esc, m = root ? root._itp : null;
+        if (!m || (sec !== 'sys' && sec !== 'sw')) return;
+        var body = root.querySelector('[data-body="' + sec + '"]'), btns = root.querySelector('[data-btns="' + sec + '"]');
+        if (!body || !btns) return;
+        var svg = function (inner) { return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + '</svg>'; };
+        var icon = {
+            edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>'),
+            save: svg('<polyline points="20 6 9 17 4 12"/>'),
+            cancel: svg('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')
+        };
+        var label = (sec === 'sys') ? 'System Information' : 'Software Applications Installed';
+        var button = function (act, title) {
+            return '<button type="button" data-act="' + act + '" data-sec="' + sec + '" title="' + title + '" aria-label="' + title + ' - ' + label + '" '
+                + 'style="background:none; border:1px solid transparent; border-radius:3px; color:inherit; cursor:pointer; padding:2px 4px; line-height:0; opacity:0.75;">' + icon[act] + '</button>';
+        };
+        btns.innerHTML = editing ? (button('save', 'Save changes') + button('cancel', 'Cancel')) : button('edit', 'Edit');
+
+        var h, i, r;
+        if (sec === 'sys') {
+            h = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px 16px;">';
+            for (i = 0; i < m.sys.length; i++) {
+                r = m.sys[i];
+                h += '<div><b>' + esc(r.k) + ':</b> ' + (editing
+                    ? '<input type="text" data-i="' + i + '" value="' + esc(r.v) + '" style="width:58%; font-size:12px; padding:1px 4px; box-sizing:border-box;">'
+                    : (r.v ? ('<span' + (r.v !== r.o ? (' title="' + (r.o ? ('Edited. Scanned value: ' + esc(r.o)) : 'Edited. No value was scanned.') + '" style="border-bottom:1px dotted;"') : '') + '>' + esc(r.v) + '</span>')
+                           : '<i style="opacity:0.6;">Not available</i>')) + '</div>';
+            }
+        } else {
+            h = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:2px 12px;">';
+            for (i = 0; i < m.sw.length; i++) {
+                r = m.sw[i];
+                h += '<div><input type="checkbox" data-i="' + i + '" ' + (r.on ? 'checked ' : '') + (editing ? '' : 'disabled ') + '> ' + esc(r.name)
+                    + (editing ? (' <input type="text" data-v="' + i + '" value="' + esc(r.v) + '" placeholder="version / note" style="width:42%; font-size:12px; padding:1px 4px; box-sizing:border-box;">')
+                               : ((r.on && r.v) ? (' <span style="opacity:0.6;">(' + esc(r.v) + ')</span>') : '')) + '</div>';
+            }
+        }
+        body.innerHTML = h + '</div>';
+    };
+
+    // Ends editing of a section: save = keep what was typed, otherwise throw it away.
+    obj.commitEdit = function (root, sec, save) {
+        var ph = pluginHandler.itprofile, m = root ? root._itp : null;
+        if (!m || !m.editing || m.editing[sec] !== true) return;
+        if (save) {
+            var inputs = root.querySelectorAll('[data-body="' + sec + '"] input'), i, idx;
+            for (i = 0; i < inputs.length; i++) {
+                if (sec === 'sys') {
+                    idx = parseInt(inputs[i].getAttribute('data-i'), 10);
+                    if (m.sys[idx]) m.sys[idx].v = inputs[i].value;
+                } else if (inputs[i].type === 'checkbox') {
+                    idx = parseInt(inputs[i].getAttribute('data-i'), 10);
+                    if (m.sw[idx]) m.sw[idx].on = inputs[i].checked;
+                } else {
+                    idx = parseInt(inputs[i].getAttribute('data-v'), 10);
+                    if (m.sw[idx]) m.sw[idx].v = inputs[i].value.replace(/^\s+|\s+$/g, '');
+                }
+            }
+        }
+        m.editing[sec] = false;
+        ph.renderEditable(root, sec, false);
     };
 
     obj.onAccess = function (server, message) {
-        var ph = pluginHandler.itprofile, prev = ph.access;
-        if (message == null || message.allowed == null || typeof message.allowed != 'object') return;
-        ph.access = { nodeid: message.nodeid, allowed: message.allowed };
-        if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != message.nodeid) return;
-        var same = prev != null && prev.nodeid == message.nodeid && JSON.stringify(prev.allowed) == JSON.stringify(message.allowed);
-        if (same) return;                                     // unchanged: leave the tab alone
-        // changed: drop the tab and any cached scan data, then bring the tab back only if the tab permission is granted
-        ph._lastScan = null;
-        ph.removeTab();
+        var ph = pluginHandler.itprofile;
+        if (message == null || typeof message.nodeid != 'string' || message.allowed == null || typeof message.allowed != 'object') return;
+        var nodeid = message.nodeid, key = JSON.stringify(message.allowed);
+        ph._acc = ph._acc || {};
+        var before = ph._acc[nodeid];
+        ph._acc[nodeid] = { allowed: message.allowed, key: key, t: Date.now() };   // answers are kept per device, and age out (see elCan)
+        var known = Object.keys(ph._acc);
+        if (known.length > 50) delete ph._acc[known[0]];
+
+        // A scan result is never kept without the permission, and a changed permission starts the tab afresh.
+        var scanOk = (message.allowed.runScan === true && message.allowed.deviceTab === true);
+        if (ph._roots && (!scanOk || (before != null && before.key !== key))) delete ph._roots[nodeid];
+
+        if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != nodeid) return;
+        var shown = !!document.getElementById('p19ph-pluginItProfile');
+        if (before != null && before.key === key && shown === (message.allowed.deviceTab === true)) return;   // nothing changed
+        ph.removeTab();                                       // show or hide the tab, and bring it back only if the tab permission is granted
         ph.onDeviceRefreshEnd();
     };
 
