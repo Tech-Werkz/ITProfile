@@ -241,29 +241,50 @@ function doGetInventory(reqid) {
         "}; " +
 
         "$diskDriveSerials = @{}; " +
+        "$getDiskSerials = @{}; " +
 
         "try { " +
-        "    Get-CimInstance Win32_DiskDrive | " +
+        "    Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | " +
         "    ForEach-Object { " +
-        "        $diskSerial = & $cleanSerial $_.SerialNumber; " +
+        "        $rawSerial = ([string]$_.SerialNumber).Trim(); " +
+        "        $adapterSerial = & $cleanSerial $_.AdapterSerialNumber; " +
+        "        $diskSerial = $null; " +
+
+        "        if ($rawSerial -match '^(?i:[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4,})\\.?$') { " +
+        "            if ($adapterSerial) { $diskSerial = $adapterSerial } " +
+        "        } else { " +
+        "            $diskSerial = & $cleanSerial $rawSerial; " +
+        "        } " +
+
         "        if ($diskSerial) { " +
         "            $diskDriveSerials[[string]$_.Index] = $diskSerial " +
         "        } " +
         "    } " +
         "} catch {} ; " +
 
+        
         "$storage = @( " +
-        "    Get-PhysicalDisk | " +
+        "    Get-PhysicalDisk -ErrorAction SilentlyContinue | " +
         "    ForEach-Object { " +
-        "        $physicalDiskSerial = & $cleanSerial $_.SerialNumber; " +
+        "        $rawSerial = ([string]$_.SerialNumber).Trim(); " +
+        "        $rawAdapterSerial = ([string]$_.AdapterSerialNumber).Trim(); " +
+        "        $adapterSerial = & $cleanSerial $rawAdapterSerial; " +
+        "        $physicalDiskSerial = & $cleanSerial $rawSerial; " +
+        "        $serial = $null; " +
 
-        "        $serial = if ( " +
-        "            $_.BusType -eq 'NVMe' -or " +
-        "            -not $diskDriveSerials.ContainsKey([string]$_.DeviceId) " +
-        "        ) { " +
-        "            $physicalDiskSerial " +
-        "        } else { " +
-        "            $diskDriveSerials[[string]$_.DeviceId] " +
+        "        if ($rawSerial -match '^(?i:[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4,})\\.?$') { " +
+        "            if ($adapterSerial) { " +
+        "                $serial = $adapterSerial " +
+        "            } " +
+        "            elseif ($diskDriveSerials.ContainsKey([string]$_.DeviceId)) { " +
+        "                $serial = $diskDriveSerials[[string]$_.DeviceId] " +
+        "            } " +
+        "            elseif ($getDiskSerials.ContainsKey([string]$_.DeviceId)) { " +
+        "                $serial = $getDiskSerials[[string]$_.DeviceId] " +
+        "            } " +
+        "        } " +
+        "        else { " +
+        "            $serial = $physicalDiskSerial " +
         "        }; " +
 
         "        [PSCustomObject]@{ " +
