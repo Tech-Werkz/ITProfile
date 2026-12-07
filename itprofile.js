@@ -11,7 +11,7 @@ module.exports.itprofile = function (parent) {
     // self-contained: no closure variables, only pluginHandler.itprofile.* and browser globals.
     obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable',
         'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'removeTab', 'onAccess', 'applyPermissions',
-        'fitResults', 'renderEditable', 'commitEdit'];
+        'fitResults', 'renderEditable', 'commitEdit', 'setScanning'];
 
     obj.server_startup = function () {
         obj._permsRegistered = obj.registerPermissions();
@@ -64,7 +64,12 @@ module.exports.itprofile = function (parent) {
         if (!page) return;
         if (live && live === kept) { ph.applyPermissions(); ph.fitResults(); return; }     // still on screen
         page.innerHTML = '';
-        if (kept) { page.appendChild(kept); ph.applyPermissions(); ph.fitResults(); return; }
+        if (kept) {
+            page.appendChild(kept); ph.applyPermissions(); ph.fitResults();
+            var sm = kept.querySelector('#itprofSummary');                 // an element taken out of the page forgets how far it was scrolled
+            if (sm && kept._scroll) sm.scrollTop = kept._scroll;
+            return;
+        }
 
         var today = new Date().toISOString().slice(0, 10);
         var fieldStyle = 'font-size:12px; padding:1px 4px; box-sizing:border-box;';
@@ -88,7 +93,9 @@ module.exports.itprofile = function (parent) {
             + '</div>';
 
         QA('pluginItProfile', html);
-        ph._roots[currentNode._id] = document.getElementById('itprofRoot');
+        var builtRoot = document.getElementById('itprofRoot');
+        builtRoot._nodeid = currentNode._id;
+        ph._roots[currentNode._id] = builtRoot;
         var ids = Object.keys(ph._roots);
         if (ids.length > 10) delete ph._roots[ids[0]];                                     // keep the ten most recent devices
         ph.applyPermissions();
@@ -110,11 +117,11 @@ module.exports.itprofile = function (parent) {
                 if (!p.elCan('deviceTab') || !p.elCan('runScan')) return;
                 if (typeof currentNode === 'undefined' || currentNode == null || !currentNode._id) { p.loadInventoryError(null, { message: 'No device selected.' }); return; }
 
-                QH('itprofSummary', '');
-                QH('itprofStatus', 'Scanning endpoint for inventory data... (first run may take longer while WMI/CIM queries complete.)');
-                var printButton = document.getElementById('itprofPrintBtn');
-                if (printButton) printButton.disabled = true;
-                btn.disabled = true;    // stays off until the answer arrives (applyPermissions), or after 3 minutes
+                var root = document.getElementById('itprofRoot');
+                if (!root || root._scanning) return;                 // one scan at a time per tab, however often the page is refreshed meanwhile
+                // An earlier result, with everything typed into it, stays on screen until the new result replaces it.
+                if (!root._itp) QH('itprofSummary', '');
+                p.setScanning(root, true);                           // Scan button off, status line counts the seconds, gives up after 190 s
 
                 try {
                     meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'getInventory', nodeid: currentNode._id });
@@ -122,9 +129,13 @@ module.exports.itprofile = function (parent) {
                     p.loadInventoryError(null, { message: 'Could not send the request: ' + (err && err.message ? err.message : String(err)) });
                     return;
                 }
-                setTimeout(function () { try { pluginHandler.itprofile.applyPermissions(); } catch (e) { } }, 180000);
             }, false);
             window.addEventListener('resize', function () { try { pluginHandler.itprofile.fitResults(); } catch (e) { } }, false);
+            // remember how far the result is scrolled (scroll events do not bubble, so listen while they travel down)
+            document.addEventListener('scroll', function (event) {
+                var t = event ? event.target : null;
+                if (t && t.id === 'itprofSummary' && t.parentNode) t.parentNode._scroll = t.scrollTop;
+            }, true);
             // coming back to the browser tab: ask at once, so a revoke is noticed without waiting for the next poll
             document.addEventListener('visibilitychange', function () {
                 try { if (!document.hidden) { pluginHandler.itprofile._accessAsked = null; pluginHandler.itprofile.requestAccess(); } } catch (e) { }
@@ -134,26 +145,25 @@ module.exports.itprofile = function (parent) {
 
     obj.loadInventoryData = function (serverObj, msg) {
         var ph = pluginHandler.itprofile, esc = ph.esc;
-        // Not allowed on this device (any more), or a late answer that belongs to another device: show nothing.
-        if (!ph.elCan('deviceTab') || !ph.elCan('runScan') || !ph.forCurrentNode(msg)) return;
-        ph.applyPermissions();   // the scan is over: re-enable the button
+        // The answer is drawn into the tab that belongs to the device it is about, whether that tab is on screen at
+        // this moment or not (MeshCentral may just have rebuilt the tab bar, or another device may be open). That tab
+        // is dropped as soon as a permission is lost (see onAccess); the server also sends the answer only while the
+        // user still holds both permissions. No tab for that device, or no permission on it: show nothing.
+        var rootEl = (msg != null && typeof msg.nodeid == 'string' && ph._roots) ? ph._roots[msg.nodeid] : null;
+        if (!rootEl || !ph.elCan('deviceTab', msg.nodeid) || !ph.elCan('runScan', msg.nodeid)) return;
 
-        var statusEl = document.getElementById('itprofStatus');
-        var summaryEl = document.getElementById('itprofSummary');
-
-        if (statusEl) statusEl.innerText = 'Scan complete.';
-
-        if (!msg || !msg.data) {
-            if (summaryEl) summaryEl.innerHTML = '<span style="color:#d9534f; font-weight:bold;">No data returned from Agent.</span>';
-            return;
-        }
-
+        // Empty answer or an error report from the agent: handled like any other failed scan.
+        if (!msg.data) { ph.loadInventoryError(null, { nodeid: msg.nodeid, message: 'No data returned from Agent.' }); return; }
         var d = msg.data;
+        if (d.error) { ph.loadInventoryError(null, { nodeid: msg.nodeid, message: 'Agent reported an error: ' + String(d.error) }); return; }
 
-        if (d.error) {
-            if (summaryEl) summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Agent reported an error:</b> ' + esc(d.error) + '</span>';
-            return;
-        }
+        ph.setScanning(rootEl, false);                        // the scan is over
+        if (ph.forCurrentNode(msg)) ph.applyPermissions();    // re-enable the button (done on return for another device's tab)
+
+        var statusEl = rootEl.querySelector('#itprofStatus');
+        var summaryEl = rootEl.querySelector('#itprofSummary');
+
+        if (statusEl) { statusEl.style.color = ''; statusEl.textContent = 'Scan complete. The result stays here until you scan again or refresh the page.'; }
 
         // ---- Build Computer Hardware Information rows ----
         // Each detected physical device receives its own row.
@@ -359,14 +369,13 @@ module.exports.itprofile = function (parent) {
         if (summaryEl) summaryEl.innerHTML = summaryHtml;
 
         // The data and the edits live on the tab's root element, which is kept across MeshCentral's tab-bar rebuilds.
-        var rootEl = document.getElementById('itprofRoot');
         if (rootEl) {
             rootEl._itp = { d: d, sys: sysModel, sw: swModel, editing: { sys: false, sw: false } };
             ph.renderEditable(rootEl, 'sys', false);
             ph.renderEditable(rootEl, 'sw', false);
         }
 
-        var pBtn = document.getElementById('itprofPrintBtn');
+        var pBtn = rootEl.querySelector('#itprofPrintBtn');
         if (pBtn) {
             pBtn.disabled = false;
             pBtn.onclick = function () { pluginHandler.itprofile.buildPrintable(); };
@@ -446,7 +455,7 @@ module.exports.itprofile = function (parent) {
             };
         }
 
-        ph.fitResults();
+        if (ph.forCurrentNode(msg)) ph.fitResults();
     };
 
 
@@ -528,18 +537,27 @@ module.exports.itprofile = function (parent) {
 
     obj.loadInventoryError = function (serverObj, msg) {
         var ph = pluginHandler.itprofile;
-        if (msg != null && msg.nodeid != null && !ph.forCurrentNode(msg)) return;   // late answer for another device
+        // the tab of the device the message is about, on screen or not (a message with no device is a browser-side error)
+        var root = (msg != null && typeof msg.nodeid == 'string' && ph._roots) ? ph._roots[msg.nodeid] : null;
+        if (msg != null && msg.nodeid != null && !root) return;                      // no tab for that device: nothing to show it in
+        if (root == null) root = document.getElementById('itprofRoot');              // browser-side error: the tab on screen
 
-        var statusEl = document.getElementById('itprofStatus');
-        var summaryEl = document.getElementById('itprofSummary');
+        var statusEl = root ? root.querySelector('#itprofStatus') : document.getElementById('itprofStatus');
+        var summaryEl = root ? root.querySelector('#itprofSummary') : document.getElementById('itprofSummary');
+        var errorText = (msg && msg.message) ? String(msg.message) : 'Unknown error occurred.';
 
-        if (statusEl) statusEl.innerText = 'Failed to load inventory data.';
-
-        if (summaryEl) {
-            var errorText = (msg && msg.message) ? msg.message : 'Unknown error occurred.';
+        // The scan is over (or was never running here). A result that is on screen, with its edits, is left alone:
+        // the message goes in the status line. Without a result the message is shown in the result area as before.
+        // "busy" means another scan on this device is already in progress (started by someone else); nothing failed.
+        ph.setScanning(root, false);
+        if (statusEl) {
+            statusEl.style.color = (msg && msg.busy) ? '' : '#d9534f';
+            statusEl.textContent = (msg && msg.busy) ? errorText : ((root && root._itp) ? ('Scan failed: ' + errorText + ' The earlier result is still shown.') : 'Failed to load inventory data.');
+        }
+        if (summaryEl && !(root && root._itp) && !(msg && msg.busy)) {
             summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Error:</b> ' + ph.esc(errorText) + '</span>';
         }
-        ph.applyPermissions();
+        if (root == null || ph.forCurrentNode(msg) || (msg != null && msg.nodeid == null)) ph.applyPermissions();
     };
 
     // ==========================================
@@ -556,11 +574,15 @@ module.exports.itprofile = function (parent) {
         return (msg != null && typeof currentNode != 'undefined' && currentNode != null && msg.nodeid === currentNode._id);
     };
 
-    obj.elCan = function (key) {                              // true only when the server said yes for THIS device, recently
+    // True when the server's latest answer for the device (default: the one on screen) said yes. The answer stands until
+    // the next one replaces it: it does not run out on its own, because answers stop coming while the browser tab is in the
+    // background, and a tab that quietly lost its permission state used to be dropped, result and all, at the next refresh.
+    obj.elCan = function (key, nodeid) {
         var ph = pluginHandler.itprofile;
-        if (typeof currentNode == 'undefined' || currentNode == null || ph._acc == null) return false;
-        var a = ph._acc[currentNode._id];
-        return (a != null && (Date.now() - a.t) < 60000 && a.allowed[key] === true);
+        var id = (nodeid != null) ? nodeid : ((typeof currentNode != 'undefined' && currentNode != null) ? currentNode._id : null);
+        if (id == null || ph._acc == null) return false;
+        var a = ph._acc[id];
+        return (a != null && a.allowed[key] === true);
     };
 
     obj.requestAccess = function () {                         // one request per device and 5 s
@@ -588,13 +610,38 @@ module.exports.itprofile = function (parent) {
 
     obj.applyPermissions = function () {                      // hide what this user may not use (tab already built)
         var ph = pluginHandler.itprofile, can = ph.elCan('runScan');
-        var b = document.getElementById('itprofRefreshBtn');
-        if (b) { b.disabled = !can; b.style.display = can ? '' : 'none'; }
+        var b = document.getElementById('itprofRefreshBtn'), here = document.getElementById('itprofRoot');
+        if (b) { b.disabled = !can || !!(here && here._scanning); b.style.display = can ? '' : 'none'; }   // off while a scan runs
         var st = document.getElementById('itprofStatus');
         if (st) {
             if (!can) { st.innerHTML = 'You can view this tab, but you do not have permission to run scans on this device.'; st.setAttribute('data-perm', '1'); }
             else if (st.getAttribute('data-perm')) { st.innerHTML = 'Ready.'; st.removeAttribute('data-perm'); }
         }
+    };
+
+    // Marks a device's tab as scanning (on) or not. While a scan runs the Scan button stays off, however often MeshCentral
+    // refreshes the page, and the status line counts the seconds. The server gives up on a silent device after 180 s and
+    // says so; if no message arrives the tab lets go by itself after 190 s so that it never stays stuck.
+    obj.setScanning = function (root, on) {
+        var ph = pluginHandler.itprofile;
+        if (!root) return;
+        if (root._tick) { clearInterval(root._tick); root._tick = null; }
+        root._scanning = on ? Date.now() : 0;
+        if (!on) return;
+        var b = root.querySelector('#itprofRefreshBtn'), st0 = root.querySelector('#itprofStatus');
+        if (b) b.disabled = true;
+        if (st0) { st0.style.color = ''; st0.removeAttribute('data-perm'); }
+        root._tick = setInterval(function () {
+            var secs = Math.round((Date.now() - root._scanning) / 1000), st = root.querySelector('#itprofStatus');
+            if (!root._scanning || !ph._roots || ph._roots[root._nodeid] !== root) { clearInterval(root._tick); root._tick = null; return; }   // finished, or the tab was dropped
+            if (secs > 190) {
+                ph.setScanning(root, false);
+                if (st) { st.style.color = '#d9534f'; st.textContent = 'No answer from the device within 3 minutes. Check that it is online, then scan again.'; }
+                if (typeof currentNode != 'undefined' && currentNode != null && currentNode._id === root._nodeid) ph.applyPermissions();
+                return;
+            }
+            if (st) st.textContent = 'Scanning endpoint for inventory data... ' + secs + ' s (the first run can take a minute while WMI/CIM queries complete.)';
+        }, 1000);
     };
 
     obj.fitResults = function () {                            // let the result area use the room that is left in the window
@@ -672,21 +719,37 @@ module.exports.itprofile = function (parent) {
     obj.onAccess = function (server, message) {
         var ph = pluginHandler.itprofile;
         if (message == null || typeof message.nodeid != 'string' || message.allowed == null || typeof message.allowed != 'object') return;
-        var nodeid = message.nodeid, key = JSON.stringify(message.allowed);
+        var nodeid = message.nodeid, allowed = message.allowed, key = JSON.stringify(allowed);
+        var tabOk = (allowed.deviceTab === true), scanOk = (tabOk && allowed.runScan === true);
         ph._acc = ph._acc || {};
+        ph._refused = ph._refused || {};
         var before = ph._acc[nodeid];
-        ph._acc[nodeid] = { allowed: message.allowed, key: key, t: Date.now() };   // answers are kept per device, and age out (see elCan)
+
+        // One "no" is not enough to take away a tab or a scan result that is on screen: the server answers "no" on purpose
+        // whenever a permission lookup fails, and such a failure can be momentary. The earlier answer stays in force, the
+        // server is asked again in 3 seconds, and only a second "no" in a row is acted on.
+        var losing = (before != null && ((before.allowed.deviceTab === true && !tabOk) || (before.allowed.runScan === true && !scanOk)));
+        if (losing && !ph._refused[nodeid]) {
+            ph._refused[nodeid] = true;
+            setTimeout(function () { try { ph._accessAsked = null; ph.requestAccess(); } catch (e) { } }, 3000);
+            return;
+        }
+        delete ph._refused[nodeid];
+
+        ph._acc[nodeid] = { allowed: allowed, key: key, t: Date.now() };   // answers are kept per device until the next one
         var known = Object.keys(ph._acc);
         if (known.length > 50) delete ph._acc[known[0]];
 
-        // A scan result is never kept without the permission, and a changed permission starts the tab afresh.
-        var scanOk = (message.allowed.runScan === true && message.allowed.deviceTab === true);
-        if (ph._roots && (!scanOk || (before != null && before.key !== key))) delete ph._roots[nodeid];
+        // A scan result is never kept without the permission to scan.
+        if (ph._roots && !scanOk) delete ph._roots[nodeid];
 
         if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != nodeid) return;
         var shown = !!document.getElementById('p19ph-pluginItProfile');
-        if (before != null && before.key === key && shown === (message.allowed.deviceTab === true)) return;   // nothing changed
-        ph.removeTab();                                       // show or hide the tab, and bring it back only if the tab permission is granted
+        if (!tabOk) { if (shown) ph.removeTab(); return; }                 // the tab permission is gone (twice in a row): take the tab out
+        if (shown && before != null && before.key === key) return;         // nothing changed
+        // Allowed. Put the tab back if it is missing (MeshCentral may just have rebuilt the tab bar) or apply the changed
+        // permission to it. A tab that is allowed is never torn down and rebuilt here, so nothing on it is lost and the
+        // page does not jump to another tab.
         ph.onDeviceRefreshEnd();
     };
 
@@ -809,15 +872,27 @@ module.exports.itprofile = function (parent) {
         try { ws.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'onAccess', nodeid: nodeid, allowed: allowed })); } catch (e) { }
     };
 
-    obj.sendError = function (ws, nodeid, text) {
-        try { ws.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', message: text, nodeid: nodeid })); } catch (e) { }
+    obj.sendError = function (ws, nodeid, text, busy) {
+        try { ws.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', message: text, nodeid: nodeid, busy: (busy === true) })); } catch (e) { }
     };
 
     obj.finish = function (reqid) {                 // closes a request: it can be answered once
         var e = obj._pending[reqid];
         delete obj._pending[reqid];
+        if (e != null && e.timer != null) { try { clearTimeout(e.timer); } catch (x) { } }
         if (e != null && obj._busy[e.nodeid] === reqid) delete obj._busy[e.nodeid];
         return e;
+    };
+
+    // A scan that nobody answered within the time limit: free the device and tell the user who asked, instead of
+    // leaving the tab waiting and the device locked with no word.
+    obj.expire = function (reqid) {
+        var e = obj.finish(reqid);
+        if (e == null) return;                                   // it was answered in time
+        obj.log('expire|' + e.nodeid, 'scan on ' + e.nodeid + ' got no answer within ' + Math.round(obj.REQUEST_TTL / 1000) + ' s and was released');
+        var web = obj.meshServer.webserver, ws = web.wssessions2 ? web.wssessions2[e.sid] : null;
+        if (ws == null || (ws.userid != null && ws.userid !== e.uid)) return;
+        obj.sendError(ws, e.nodeid, 'The device did not answer within ' + Math.round(obj.REQUEST_TTL / 60000) + ' minutes, so the scan was cancelled. Check that it is online, then scan again.');
     };
 
     obj.prune = function () {
@@ -831,10 +906,19 @@ module.exports.itprofile = function (parent) {
             var sid = ws.sessionId, agent = obj.meshServer.webserver.wsagents[nodeid];
             if (typeof sid != 'string' || agent == null || agent.dbNodeKey !== nodeid) { obj.sendError(ws, nodeid, 'Agent is offline or disconnected.'); return; }
             obj.prune();
-            if (obj._busy[nodeid] != null) { obj.sendError(ws, nodeid, 'A scan is already running on this device. Wait for it to finish.'); return; }
+            // A request that was sent to an agent connection that has since gone (the device reconnected) will never be
+            // answered: release it now instead of making everybody wait out the time limit.
+            var held = obj._busy[nodeid], heldEntry = (held != null) ? obj._pending[held] : null;
+            if (heldEntry != null && heldEntry.agent !== agent) { obj.log('lost|' + nodeid, 'released a scan on ' + nodeid + ': the device reconnected'); obj.finish(held); }
+            if (obj._busy[nodeid] != null) {
+                var since = Math.max(0, Math.round((Date.now() - obj._pending[obj._busy[nodeid]].t) / 1000));
+                obj.sendError(ws, nodeid, 'A scan is already running on this device (started ' + since + ' s ago). Wait for it to finish; if the device does not answer it is released after ' + Math.round(obj.REQUEST_TTL / 60000) + ' minutes.', true);
+                return;
+            }
             var reqid = crypto.randomBytes(16).toString('hex');
-            obj._pending[reqid] = { sid: sid, uid: user._id, nodeid: nodeid, t: Date.now() };
+            obj._pending[reqid] = { sid: sid, uid: user._id, nodeid: nodeid, t: Date.now(), agent: agent, timer: null };
             obj._busy[nodeid] = reqid;
+            try { obj._pending[reqid].timer = setTimeout(function () { obj.expire(reqid); }, obj.REQUEST_TTL); if (obj._pending[reqid].timer && obj._pending[reqid].timer.unref) obj._pending[reqid].timer.unref(); } catch (x) { }
             try {
                 // The agent is told nothing about who asked: only the one-time id it must echo back.
                 agent.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', pluginaction: 'getInventory', reqid: reqid }));

@@ -1,944 +1,1053 @@
+/**
+ * @description MeshCentral IT Profile Plugin - Agent Side
+ * @note Runs in MeshCore (duktape) - ES5 compliant. All code and comments in English.
+ */
+
 "use strict";
 
-var crypto = require('crypto');
-
-module.exports.itprofile = function (parent) {
-    var obj = {};
-    obj.parent = parent;
-    obj.meshServer = parent.parent;
-
-    // Functions exposed to the frontend browser. MeshCentral serializes each one with toString(), so they must be
-    // self-contained: no closure variables, only pluginHandler.itprofile.* and browser globals.
-    obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable',
-        'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'removeTab', 'onAccess', 'applyPermissions',
-        'fitResults', 'renderEditable', 'commitEdit'];
-
-    obj.server_startup = function () {
-        obj._permsRegistered = obj.registerPermissions();
-        console.log('IT Profile plugin loaded on server. ' + (obj._permsRegistered
-            ? 'Plugin permissions registered (default: denied).'
-            : 'No working plugin permission API: only full administrators can use it.'));
-    };
-
-    // ==========================================
-    // Part 1: Client-Side Code (Injected into browser)
-    // ==========================================
-
-    obj.onDeviceRefreshEnd = function () {
-        if (typeof currentNode === 'undefined' || currentNode == null) return;
-        if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
-
-        // Permission gate: the server decides what this user may do on this device (the answer arrives in onAccess).
-        // Without the tab permission the tab is never registered, so the user does not see it at all.
-        var ph = pluginHandler.itprofile;
-        ph.requestAccess();
-        // Keep asking while a Windows device is open so a grant or revoke applies without a page reload:
-        // every 10 s, every 30 s once the server has said no (throttled again in requestAccess).
-        if (!ph._accessTimer) ph._accessTimer = setInterval(function () {
-            try {
-                if (document.hidden || typeof currentNode === 'undefined' || currentNode == null) return;
-                if (!currentNode.osdesc || currentNode.osdesc.toLowerCase().indexOf('windows') === -1) return;
-                var known = ph._acc ? ph._acc[currentNode._id] : null, denied = (known != null && known.allowed.deviceTab !== true);
-                ph.fitResults();
-                if (denied && ((ph._idle = (ph._idle || 0) + 1) % 3) !== 0) return;
-                ph.requestAccess();
-            } catch (e) { }
-        }, 10000);
-        if (!ph.elCan('deviceTab')) return;
-
-        var fresh = !document.getElementById('pluginItProfile');
-        pluginHandler.registerPluginTab({ tabTitle: 'IT Profile', tabId: 'pluginItProfile' });
-        if (fresh) {
-            // The answer usually arrives after MeshCentral built the tab bar, so show our tab the way MeshCentral would have.
-            var span = document.getElementById('p19ph-pluginItProfile'), pg = document.getElementById('pluginItProfile');
-            var last = (typeof getstore === 'function') ? getstore('_curPluginPage', null) : null;
-            if (span && last === 'pluginItProfile') pluginHandler.callPluginPage('pluginItProfile', span);
-            else if (span && pg && !span.classList.contains('on')) pg.style.display = 'none';
-        }
-
-        // MeshCentral clears and rebuilds the whole tab bar on every device refresh, which used to wipe the result.
-        // The tab's page is therefore kept in memory per device (results, edits and typed fields included) and put
-        // back here. It lasts until the browser page is refreshed, or until the permission is taken away.
-        ph._roots = ph._roots || {};
-        var page = document.getElementById('pluginItProfile'), live = document.getElementById('itprofRoot'), kept = ph._roots[currentNode._id];
-        if (!page) return;
-        if (live && live === kept) { ph.applyPermissions(); ph.fitResults(); return; }     // still on screen
-        page.innerHTML = '';
-        if (kept) {
-            page.appendChild(kept); ph.applyPermissions(); ph.fitResults();
-            var sm = kept.querySelector('#itprofSummary');                 // an element taken out of the page forgets how far it was scrolled
-            if (sm && kept._scroll) sm.scrollTop = kept._scroll;
-            return;
-        }
-
-        var today = new Date().toISOString().slice(0, 10);
-        var fieldStyle = 'font-size:12px; padding:1px 4px; box-sizing:border-box;';
-
-        var html = ''
-            + '<div style="padding:6px 10px;" id="itprofRoot">'
-            + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
-            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile</span>'
-            + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
-            + '    <button id="itprofPrintBtn" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
-            + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
-            + '  </div>'
-            + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; margin-bottom:6px; font-size:12px; background: rgba(128,128,128,0.1); padding:4px 8px; border-radius:4px; border:1px solid rgba(128,128,128,0.2);">'
-            + '    <b>Record details (manual)</b>'
-            + '    <label>Date of Profiling <input type="date" id="itprofDate" value="' + today + '" style="width:125px; ' + fieldStyle + '"></label>'
-            + '    <label>Control No. <input type="text" id="itprofControlNo" style="width:100px; ' + fieldStyle + '"></label>'
-            + '    <label>Name of User <input type="text" id="itprofUserName" style="width:150px; ' + fieldStyle + '"></label>'
-            + '    <label>Dept./Branch <input type="text" id="itprofDept" style="width:130px; ' + fieldStyle + '"></label>'
-            + '  </div>'
-            + '  <div id="itprofSummary" style="font-size:13px; line-height:1.4; overflow-y:auto; overflow-x:hidden;"></div>'
-            + '</div>';
-
-        QA('pluginItProfile', html);
-        ph._roots[currentNode._id] = document.getElementById('itprofRoot');
-        var ids = Object.keys(ph._roots);
-        if (ids.length > 10) delete ph._roots[ids[0]];                                     // keep the ten most recent devices
-        ph.applyPermissions();
-        ph.fitResults();
-
-        // One set of page-wide handlers (the tab itself is rebuilt by MeshCentral from time to time).
-        if (!document._itprofileScanHandler) {
-            document._itprofileScanHandler = true;
-            document.addEventListener('click', function (event) {
-                var btn = event ? event.target : null;
-                // switching tabs shows our page: size the result area once it is visible
-                if (btn && btn.closest && btn.closest('#p19headers')) setTimeout(function () { try { pluginHandler.itprofile.fitResults(); } catch (e) { } }, 50);
-                while (btn && btn !== document && btn.id !== 'itprofRefreshBtn') btn = btn.parentNode;
-                if (!btn || btn === document) return;
-                event.preventDefault();
-
-                var p = pluginHandler.itprofile;
-                // The server checks again; this only avoids sending a request that is certain to be refused.
-                if (!p.elCan('deviceTab') || !p.elCan('runScan')) return;
-                if (typeof currentNode === 'undefined' || currentNode == null || !currentNode._id) { p.loadInventoryError(null, { message: 'No device selected.' }); return; }
-
-                QH('itprofSummary', '');
-                QH('itprofStatus', 'Scanning endpoint for inventory data... (first run may take longer while WMI/CIM queries complete.)');
-                var printButton = document.getElementById('itprofPrintBtn');
-                if (printButton) printButton.disabled = true;
-                btn.disabled = true;    // stays off until the answer arrives (applyPermissions), or after 3 minutes
-
-                try {
-                    meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'getInventory', nodeid: currentNode._id });
-                } catch (err) {
-                    p.loadInventoryError(null, { message: 'Could not send the request: ' + (err && err.message ? err.message : String(err)) });
-                    return;
-                }
-                setTimeout(function () { try { pluginHandler.itprofile.applyPermissions(); } catch (e) { } }, 180000);
-            }, false);
-            window.addEventListener('resize', function () { try { pluginHandler.itprofile.fitResults(); } catch (e) { } }, false);
-            // remember how far the result is scrolled (scroll events do not bubble, so listen while they travel down)
-            document.addEventListener('scroll', function (event) {
-                var t = event ? event.target : null;
-                if (t && t.id === 'itprofSummary' && t.parentNode) t.parentNode._scroll = t.scrollTop;
-            }, true);
-            // coming back to the browser tab: ask at once, so a revoke is noticed without waiting for the next poll
-            document.addEventListener('visibilitychange', function () {
-                try { if (!document.hidden) { pluginHandler.itprofile._accessAsked = null; pluginHandler.itprofile.requestAccess(); } } catch (e) { }
-            }, false);
-        }
-    };
-
-    obj.loadInventoryData = function (serverObj, msg) {
-        var ph = pluginHandler.itprofile, esc = ph.esc;
-        // The answer is drawn into the tab that belongs to the device it is about, whether that tab is on screen at
-        // this moment or not (MeshCentral may just have rebuilt the tab bar, or another device may be open). That tab
-        // is dropped as soon as a permission is lost (see onAccess); the server also sends the answer only while the
-        // user still holds both permissions. No tab for that device, or no permission on it: show nothing.
-        var rootEl = (msg != null && typeof msg.nodeid == 'string' && ph._roots) ? ph._roots[msg.nodeid] : null;
-        if (!rootEl || !ph.elCan('deviceTab', msg.nodeid) || !ph.elCan('runScan', msg.nodeid)) return;
-        if (ph.forCurrentNode(msg)) ph.applyPermissions();   // the scan is over: re-enable the button (done on return for another device's tab)
-
-        var statusEl = rootEl.querySelector('#itprofStatus');
-        var summaryEl = rootEl.querySelector('#itprofSummary');
-
-        if (statusEl) statusEl.innerText = 'Scan complete. The result stays here until you scan again or refresh the page.';
-
-        if (!msg || !msg.data) {
-            if (summaryEl) summaryEl.innerHTML = '<span style="color:#d9534f; font-weight:bold;">No data returned from Agent.</span>';
-            return;
-        }
-
-        var d = msg.data;
-
-        if (d.error) {
-            if (summaryEl) summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Agent reported an error:</b> ' + esc(d.error) + '</span>';
-            return;
-        }
-
-        // ---- Build Computer Hardware Information rows ----
-        // Each detected physical device receives its own row.
-        // This keeps its serial/property number, acquisition date and cost separate.
-
-        var rows = [
-            [d.builtType || 'System Unit', (d.manufacturer || '') + ' ' + (d.model || '') + (d.biosVersion ? (' | BIOS ' + d.biosVersion) : ''), d.serialNumber || '', false],
-            ['Processor', d.cpu ? (d.cpu.name + ' (' + d.cpu.cores + 'C/' + d.cpu.logicalProcessors + 'T)') : '', '', false],
-            ['Motherboard', d.motherboard ? ((d.motherboard.manufacturer || '') + ' ' + (d.motherboard.product || '')) : '', d.motherboard ? (d.motherboard.serialNumber || '') : '', false]
-        ];
-
-        // SMBIOS/WMI FormFactor 14 is an SMD (soldered) memory device. Some
-        // systems report the same fact only through their slot/locator label.
-        function getMemoryMountStatus(memoryModule) {
-            var formFactor = memoryModule.formFactor;
-            var formFactorNumber = parseInt(formFactor, 10);
-            var formFactorText = String(formFactor).toLowerCase();
-            var location = [memoryModule.deviceLocator, memoryModule.bankLabel, memoryModule.tag, memoryModule.slot, memoryModule.location].join(' ').toLowerCase();
-            if (formFactorNumber === 14 || formFactorText === 'smd' || formFactorText === 'surface mount' || location.indexOf('onboard') >= 0 || location.indexOf('on-board') >= 0 || location.indexOf('soldered') >= 0 || location.indexOf('embedded') >= 0) return 'Built-in';
-            return 'Removable';
-        }
-
-        if (d.memoryModules && d.memoryModules.length) {
-            for (var memIdx = 0; memIdx < d.memoryModules.length; memIdx++) {
-                var memoryModule = d.memoryModules[memIdx];
-                rows.push([
-                    'Memory (RAM)',
-                    (memoryModule.capacityGB || '?') + 'GB @ ' + (memoryModule.speedMHz || '?') + 'MHz ' + (memoryModule.manufacturer || '') + ' (' + getMemoryMountStatus(memoryModule) + ')',
-                    memoryModule.serialNumber || '',
-                    false
-                ]);
-            }
-        } else {
-            rows.push(['Memory (RAM)', (d.memoryTotalGB || '?') + 'GB Total', '', false]);
-        }
-
-        if (d.storage && d.storage.length) {
-            for (var storageIdx = 0; storageIdx < d.storage.length; storageIdx++) {
-                var storageDevice = d.storage[storageIdx];
-                rows.push([
-                    'Storage Device',
-                    (storageDevice.model || 'Unknown') + ' ' + (storageDevice.sizeGB || '?') + 'GB (' + (storageDevice.mediaType || '?') + ', ' + (storageDevice.healthStatus || '?') + ')',
-                    storageDevice.serialNumber || '',
-                    false
-                ]);
-            }
-        } else {
-            rows.push(['Storage Device', 'Not detected', '', false]);
-        }
-
-        function addDetectedRows(component, devices, noDeviceText, specification, serialNumber) {
-            var deviceList, deviceIdx, device;
-            if (!devices || devices.length === 0) {
-                rows.push([component, noDeviceText, '', false]);
-                return;
-            }
-            deviceList = Object.prototype.toString.call(devices) === '[object Array]' ? devices : [devices];
-            for (deviceIdx = 0; deviceIdx < deviceList.length; deviceIdx++) {
-                device = deviceList[deviceIdx];
-                rows.push([component, specification(device), serialNumber ? serialNumber(device) : '', false]);
-            }
-        }
-
-        addDetectedRows('Video Card', d.video, 'Not detected', function (video) {
-            return (video.name || 'Unknown') + (video.vramGB ? (' (' + video.vramGB + 'GB)') : '');
-        });
-        addDetectedRows('CD / DVD-ROM', d.optical, 'Not detected', function (opticalDrive) {
-            return opticalDrive || 'Unknown';
-        });
-        addDetectedRows('Keyboard', d.keyboard, 'Not detected', function (keyboard) {
-            return keyboard || 'Unknown';
-        });
-        addDetectedRows('Mouse', d.pointingDevice, 'Not detected', function (pointingDevice) {
-            return pointingDevice || 'Unknown';
-        });
-        addDetectedRows('Monitor', d.monitors, 'Not detected (needs active display/driver)', function (monitor) {
-            return (monitor.manufacturer || '') + ' ' + (monitor.model || '');
-        }, function (monitor) {
-            return monitor.serialNumber || '';
-        });
-
-        rows = rows.concat([
-            ['UPS', '', '', true],
-            ['AVR / AVS', '', '', true],
-            ['Document Scanner', '', '', true],
-            ['Barcode Scanner', '', '', true],
-            ['Cash Drawer', '', '', true]
-        ]);
-
-        addDetectedRows('Printer/s', d.printers, 'None detected', function (printer) {
-            return printer || 'Unknown';
-        });
-        addDetectedRows('External / Flash Drive', d.externalDrives, 'None connected at scan time', function (externalDrive) {
-            return (externalDrive.model || 'Unknown') + ' ' + (externalDrive.sizeGB || '?') + 'GB';
-        }, function (externalDrive) {
-            return externalDrive.serialNumber || '';
-        });
-        addDetectedRows('Webcam', d.webcam, 'Not detected', function (webcam) {
-            return webcam || 'Unknown';
-        });
-        addDetectedRows('Speaker / Headset', d.audioDevices, 'Not detected', function (audioDevice) {
-            return audioDevice || 'Unknown';
-        });
-
-        var hwRowsHtml = '';
-        for (var r = 0; r < rows.length; r++) {
-            var comp = rows[r][0], spec = rows[r][1], serial = rows[r][2], manualOnly = rows[r][3];
-            hwRowsHtml += '<tr>'
-                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);">' + esc(comp) + '</td>'
-                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);">' + (manualOnly ? '<input type="text" placeholder="Manual entry" style="width:100%;">' : '<span class="itprofEditableSpec" tabindex="0" title="Click to edit" style="display:block; min-height:16px; cursor:text;">' + esc(spec) + '</span>') + '</td>'
-                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);"><input type="text" value="' + esc(serial) + '" placeholder="Property No." style="width:100%;"></td>'
-                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);"><input type="date" style="width:100%;"></td>'
-                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);"><input type="text" placeholder="Cost" style="width:100%;"></td>'
-                + '</tr>';
-        }
-
-        var hwTableHtml = '<table style="width:100%; border-collapse:collapse; font-size:12px;">'
-            + '<thead><tr>'
-            + '<th style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3); text-align:left;">Component</th>'
-            + '<th style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3); text-align:left;">Specifications</th>'
-            + '<th style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3); text-align:left;">Property No./Serial</th>'
-            + '<th style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3); text-align:left;">Acquisition Date</th>'
-            + '<th style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3); text-align:left;">Acquisition Cost</th>'
-            + '</tr></thead><tbody>' + hwRowsHtml + '</tbody></table>';
-
-        // ---- System Information ----
-        function str(x) { return (x == null) ? '' : String(x); }
-        var localUsersStr = '';
-        if (d.localUsers) {
-            var uParts = [];
-            for (var uIdx = 0; uIdx < d.localUsers.length; uIdx++) {
-                uParts.push(d.localUsers[uIdx].name + (d.localUsers[uIdx].isAdmin ? ' (Admin)' : ''));
-            }
-            localUsersStr = uParts.join(', ');
-        }
-
-        // Plain (unescaped) values: they are escaped where they are drawn, and the edit buttons work on these.
-        var sysInfoPairs = [
-            ['Built Category', str(d.builtCategory)],
-            ['Processor Type', str(d.processorType)],
-            ['Operative System', str(d.operatingSystem) + ' (' + str(d.osVersion) + ')'],
-            ['Product Key', str(d.productKey)],
-            ['Connection', str(d.connectionType)],
-            ['System Type', str(d.systemType)],
-            ['IPv4 Address', str(d.ipv4Address)],
-            ['Computer Name', str(d.computerName)],
-            ['Subnet Mask', str(d.subnetMask)],
-            ['Login Name', str(d.loginName)],
-            ['Default Gateway', str(d.defaultGateway)],
-            ['User Accounts', str(localUsersStr)],
-            ['Preferred DNS', str(d.preferredDNS)],
-            ['Windows Image Date', str(d.windowsImageDate)],
-            ['USB Storage', str(d.usbStorage)],
-            ['Windows Restore Point Date', str(d.restorePointDate) || 'None found']
-        ];
-        var sysModel = [];
-        for (var sp = 0; sp < sysInfoPairs.length; sp++) {
-            sysModel.push({ k: sysInfoPairs[sp][0], v: sysInfoPairs[sp][1], o: sysInfoPairs[sp][1] });
-        }
-
-        // ---- Software checklist ----
-        var swModel = [];
-        if (d.installedSoftwareChecklist) {
-            var keys = Object.keys(d.installedSoftwareChecklist);
-            for (var ck = 0; ck < keys.length; ck++) {
-                var found = d.installedSoftwareChecklist[keys[ck]];
-                swModel.push({ name: keys[ck], on: !!found, v: found ? String(found) : '', oOn: !!found, oV: found ? String(found) : '' });
-            }
-        }
-
-        var allSoftwareHtml = '<details class="itprofAllSoftware" style="margin-top:8px;"><summary style="cursor:pointer;">All detected installed programs (' + (d.installedSoftwareAll ? d.installedSoftwareAll.length : 0) + ')</summary>'
-            + '<div class="itprofAllSoftwareList" style="max-height:180px; overflow-y:auto; font-size:12px; margin-top:6px;">';
-        if (d.installedSoftwareAll) {
-            for (var asIdx = 0; asIdx < d.installedSoftwareAll.length; asIdx++) {
-                var sw = d.installedSoftwareAll[asIdx];
-                allSoftwareHtml += '<div>' + esc(sw.name) + (sw.version ? (' <span style="opacity:0.6;">v' + esc(sw.version) + '</span>') : '') + '</div>';
-            }
-        }
-        allSoftwareHtml += '</div></details>';
-
-        // ---- Sign-off (always manual) ----
-        var soStyle = 'width:100%; font-size:12px; padding:1px 4px; box-sizing:border-box;';
-        var signoffHtml = '<div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px;">'
-            + '<div>Profiled by: <input type="text" id="itprofSignProfiled" style="' + soStyle + '" placeholder="Technician in-charge"></div>'
-            + '<div>Accepted by: <input type="text" id="itprofSignAccepted" style="' + soStyle + '" placeholder="User / Accountable Person"></div>'
-            + '<div>Evaluated by: <input type="text" id="itprofSignEvaluated" style="' + soStyle + '" placeholder="InfoSec Team"></div>'
-            + '</div>';
-
-        var sectionStyle = 'margin-bottom:8px; background: rgba(128,128,128,0.1); padding:8px 10px; border-radius:5px; border:1px solid rgba(128,128,128,0.2);';
-        var titleStyle = 'display:flex; align-items:center; gap:4px; font-weight:bold; margin-bottom:6px;';
-        // header with room for the edit buttons (drawn by renderEditable)
-        function editableTitle(title, sec) {
-            return '<div style="' + titleStyle + '"><span>' + title + '</span><span data-btns="' + sec + '" style="display:inline-flex; gap:2px;"></span></div>';
-        }
-
-        var summaryHtml = ''
-            + '<div style="' + sectionStyle + '"><div style="' + titleStyle + '">Computer Hardware Information</div>' + hwTableHtml + '</div>'
-            + '<div style="' + sectionStyle + '">' + editableTitle('System Information', 'sys') + '<div data-body="sys"></div></div>'
-            + '<div style="' + sectionStyle + '">' + editableTitle('Software Applications Installed', 'sw') + '<div data-body="sw"></div>' + allSoftwareHtml + '</div>'
-            + '<div style="' + sectionStyle + '"><div style="' + titleStyle + '">Sign-off</div>' + signoffHtml + '</div>'
-            + '<div style="margin-top:6px; opacity:0.6; font-size:12px; text-align:right;"><i>Scanned at: ' + esc(d.collectedAt) + '</i></div>';
-
-        if (summaryEl) summaryEl.innerHTML = summaryHtml;
-
-        // The data and the edits live on the tab's root element, which is kept across MeshCentral's tab-bar rebuilds.
-        if (rootEl) {
-            rootEl._itp = { d: d, sys: sysModel, sw: swModel, editing: { sys: false, sw: false } };
-            ph.renderEditable(rootEl, 'sys', false);
-            ph.renderEditable(rootEl, 'sw', false);
-        }
-
-        var pBtn = rootEl.querySelector('#itprofPrintBtn');
-        if (pBtn) {
-            pBtn.disabled = false;
-            pBtn.onclick = function () { pluginHandler.itprofile.buildPrintable(); };
-        }
-
-        if (summaryEl) {
-            summaryEl.onclick = function (event) {
-                var target = event ? (event.target || event.srcElement) : null;
-                var ph2 = pluginHandler.itprofile;
-
-                // edit / save / cancel buttons in the section headers
-                var editBtn = (target && target.closest) ? target.closest('button[data-act]') : null;
-                if (editBtn) {
-                    if (event.preventDefault) event.preventDefault();
-                    var holder = document.getElementById('itprofRoot');
-                    if (!ph2.elCan('deviceTab') || !ph2.elCan('runScan') || !holder || !holder._itp) return;
-                    var section = editBtn.getAttribute('data-sec'), act = editBtn.getAttribute('data-act');
-                    if (section !== 'sys' && section !== 'sw') return;
-                    if (act === 'edit') { holder._itp.editing[section] = true; ph2.renderEditable(holder, section, true); }
-                    else if (act === 'save' || act === 'cancel') { ph2.commitEdit(holder, section, act === 'save'); }
-                    return;
-                }
-
-                if (!target || target.className !== 'itprofEditableSpec') return;
-
-                var oldValue = target.textContent || target.innerText || '';
-                var editor = document.createElement(oldValue.length > 80 ? 'textarea' : 'input');
-                editor.type = 'text';
-                editor.value = oldValue;
-                editor.style.width = '100%';
-                editor.style.boxSizing = 'border-box';
-                if (editor.tagName.toLowerCase() === 'textarea') {
-                    editor.rows = 3;
-                }
-
-                function saveSpecification() {
-                    if (!editor.parentNode) return;
-                    var replacement = document.createElement('span');
-                    replacement.className = 'itprofEditableSpec';
-                    replacement.tabIndex = 0;
-                    replacement.title = 'Click to edit';
-                    replacement.style.display = 'block';
-                    replacement.style.minHeight = '16px';
-                    replacement.style.cursor = 'text';
-                    replacement.appendChild(document.createTextNode(editor.value));
-                    editor.parentNode.replaceChild(replacement, editor);
-                }
-
-                editor.onblur = saveSpecification;
-                editor.onkeydown = function (keyEvent) {
-                    keyEvent = keyEvent || window.event;
-                    if (keyEvent.keyCode === 13 && editor.tagName.toLowerCase() !== 'textarea') {
-                        if (keyEvent.preventDefault) keyEvent.preventDefault();
-                        saveSpecification();
-                    } else if (keyEvent.keyCode === 27) {
-                        editor.value = oldValue;
-                        saveSpecification();
-                    }
-                };
-
-                target.parentNode.replaceChild(editor, target);
-                editor.focus();
-                if (editor.select) editor.select();
-            };
-
-            // Enter saves and Escape cancels while a section header's editor is open
-            summaryEl.onkeydown = function (event) {
-                var t = event ? event.target : null, ph2 = pluginHandler.itprofile;
-                if (!t || !t.closest || !(event.key === 'Enter' || event.key === 'Escape')) return;
-                var body = t.closest('[data-body]');
-                var holder = document.getElementById('itprofRoot');
-                if (!body || !holder || !holder._itp || t.tagName !== 'INPUT' || t.type === 'checkbox') return;
-                var section = body.getAttribute('data-body');
-                if (!holder._itp.editing[section] || !ph2.elCan('runScan')) return;
-                if (event.preventDefault) event.preventDefault();
-                ph2.commitEdit(holder, section, event.key === 'Enter');
-            };
-        }
-
-        if (ph.forCurrentNode(msg)) ph.fitResults();
-    };
-
-
-    obj.buildPrintable = function () {
-        var ph = pluginHandler.itprofile, esc = ph.esc;
-        if (!ph.elCan('deviceTab') || !ph.elCan('runScan')) return;
-        var root = document.getElementById('itprofRoot'), m = root ? root._itp : null;
-        if (!m) return;
-        // whatever is still being edited becomes part of the printout
-        ph.commitEdit(root, 'sys', true);
-        ph.commitEdit(root, 'sw', true);
-        var d = m.d;
-
-        function val(id) {
-            var el = document.getElementById(id);
-            return el ? esc(el.value) : '';
-        }
-
-        var rowsForPrint = document.querySelectorAll('#itprofSummary table tbody tr');
-        var hwRowsPrintHtml = '';
-        for (var i = 0; i < rowsForPrint.length; i++) {
-            var cells = rowsForPrint[i].querySelectorAll('td');
-            var cellVals = [];
-            for (var c = 0; c < cells.length; c++) {
-                var inp = cells[c].querySelector('input, textarea');
-                cellVals.push(esc(inp ? inp.value : cells[c].innerText));
-            }
-            hwRowsPrintHtml += '<tr><td>' + cellVals.join('</td><td>') + '</td></tr>';
-        }
-
-        var w = window.open('', '_blank');
-        if (!w) return;
-
-        // System Information and the software checklist are printed from the data, so edits are included.
-        var sysPrintHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px;">';
-        for (var sIdx = 0; sIdx < m.sys.length; sIdx++) {
-            sysPrintHtml += '<div><b>' + esc(m.sys[sIdx].k) + ':</b> ' + (m.sys[sIdx].v ? esc(m.sys[sIdx].v) : '<i>Not available</i>') + '</div>';
-        }
-        sysPrintHtml += '</div>';
-
-        var softwareChecklistHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:2px 12px;">';
-        for (var wIdx = 0; wIdx < m.sw.length; wIdx++) {
-            var item = m.sw[wIdx];
-            softwareChecklistHtml += '<div>' + (item.on ? '&#9745;' : '&#9744;') + ' ' + esc(item.name) + (item.on && item.v ? (' <span style="opacity:0.6;">(' + esc(item.v) + ')</span>') : '') + '</div>';
-        }
-        softwareChecklistHtml += '</div>';
-
-        var allSoftwarePrintHtml = '<div style="font-size:12px; margin-top:6px;"><b>All detected installed programs (' + (d.installedSoftwareAll ? d.installedSoftwareAll.length : 0) + ')</b>';
-        if (d.installedSoftwareAll) {
-            for (var asPrintIdx = 0; asPrintIdx < d.installedSoftwareAll.length; asPrintIdx++) {
-                var printSw = d.installedSoftwareAll[asPrintIdx];
-                allSoftwarePrintHtml += '<div>' + esc(printSw.name) + (printSw.version ? (' <span style="opacity:0.6;">v' + esc(printSw.version) + '</span>') : '') + '</div>';
-            }
-        }
-        allSoftwarePrintHtml += '</div>';
-
-        var signoffPrintHtml = '<table><tr><td><b>Profiled by:</b> ' + val('itprofSignProfiled') + '</td><td><b>Accepted by:</b> ' + val('itprofSignAccepted') + '</td><td><b>Evaluated by:</b> ' + val('itprofSignEvaluated') + '</td></tr></table>';
-
-        var printHtml = '<!DOCTYPE html><html><head><title>IT Inventory Profile - ' + esc(d.computerName) + '</title>'
-            + '<style>body{font-family:Arial,sans-serif;font-size:12px;margin:24px;} table{width:100%;border-collapse:collapse;margin-bottom:16px;} '
-            + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;} h1{font-size:18px;} h2{font-size:14px;margin-top:20px;}</style></head><body>'
-            + '<h1>IT Inventory Profile (SIDC-SS-F-ICT-013)</h1>'
-            + '<table><tr><td><b>Date of Profiling:</b> ' + val('itprofDate') + '</td><td><b>Control No.:</b> ' + val('itprofControlNo') + '</td></tr>'
-            + '<tr><td><b>Name of User:</b> ' + val('itprofUserName') + '</td><td><b>Dept./Branch:</b> ' + val('itprofDept') + '</td></tr></table>'
-            + '<h2>Computer Hardware Information</h2>'
-            + '<table><thead><tr><th>Component</th><th>Specifications</th><th>Property No./Serial</th><th>Acquisition Date</th><th>Acquisition Cost</th></tr></thead>'
-            + '<tbody>' + hwRowsPrintHtml + '</tbody></table>'
-            + '<h2>System Information</h2>' + sysPrintHtml
-            + '<h2>Software Applications Installed</h2>' + softwareChecklistHtml + allSoftwarePrintHtml
-            + '<h2>Sign-off</h2>' + signoffPrintHtml
-            + '<script>window.onload = function(){ window.print(); };<\/script>'
-            + '</body></html>';
-
-        w.document.open();
-        w.document.write(printHtml);
-        w.document.close();
-    };
-
-
-    obj.loadInventoryError = function (serverObj, msg) {
-        var ph = pluginHandler.itprofile;
-        // the tab of the device the message is about, on screen or not (a message with no device is a browser-side error)
-        var root = (msg != null && typeof msg.nodeid == 'string' && ph._roots) ? ph._roots[msg.nodeid] : null;
-        if (msg != null && msg.nodeid != null && !root) return;                      // no tab for that device: nothing to show it in
-
-        var statusEl = root ? root.querySelector('#itprofStatus') : document.getElementById('itprofStatus');
-        var summaryEl = root ? root.querySelector('#itprofSummary') : document.getElementById('itprofSummary');
-
-        if (statusEl) statusEl.innerText = 'Failed to load inventory data.';
-
-        if (summaryEl) {
-            var errorText = (msg && msg.message) ? msg.message : 'Unknown error occurred.';
-            summaryEl.innerHTML = '<span style="color:#d9534f;"><b>Error:</b> ' + ph.esc(errorText) + '</span>';
-        }
-        if (root == null || ph.forCurrentNode(msg)) ph.applyPermissions();
-    };
-
-    // ==========================================
-    // Part 1b: Client-side permission handling (exported, serialized with toString: keep self-contained)
-    // The browser only mirrors what the server decided. The server enforces every rule again on every request.
-    // ==========================================
-
-    obj.esc = function (s) {
-        if (s == null) return '';
-        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    };
-
-    obj.forCurrentNode = function (msg) {                     // true when a server message is about the device on screen
-        return (msg != null && typeof currentNode != 'undefined' && currentNode != null && msg.nodeid === currentNode._id);
-    };
-
-    // True when the server's latest answer for the device (default: the one on screen) said yes. The answer stands until
-    // the next one replaces it: it does not run out on its own, because answers stop coming while the browser tab is in the
-    // background, and a tab that quietly lost its permission state used to be dropped, result and all, at the next refresh.
-    obj.elCan = function (key, nodeid) {
-        var ph = pluginHandler.itprofile;
-        var id = (nodeid != null) ? nodeid : ((typeof currentNode != 'undefined' && currentNode != null) ? currentNode._id : null);
-        if (id == null || ph._acc == null) return false;
-        var a = ph._acc[id];
-        return (a != null && a.allowed[key] === true);
-    };
-
-    obj.requestAccess = function () {                         // one request per device and 5 s
-        var ph = pluginHandler.itprofile;
-        if (typeof currentNode == 'undefined' || currentNode == null) return;
-        var now = Date.now(), asked = ph._accessAsked;
-        if (asked != null && asked.nodeid == currentNode._id && (now - asked.t) < 5000) return;
-        ph._accessAsked = { nodeid: currentNode._id, t: now };
-        meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'checkAccess', nodeid: currentNode._id });
-    };
-
-    obj.removeTab = function () {                             // take the tab, and anything on screen in it, out of the page
-        var span = document.getElementById('p19ph-pluginItProfile'), page = document.getElementById('pluginItProfile');
-        var wasActive = (span != null && span.classList.contains('on'));
-        if (span && span.parentNode) span.parentNode.removeChild(span);
-        if (page && page.parentNode) page.parentNode.removeChild(page);
-        var left = document.querySelectorAll('#p19headers span');
-        if (left.length === 0) {                              // no plugin tab is left: hide "Plugins" and leave its (now empty) view
-            QV('MainDevPlugins', false);
-            if (typeof xxcurrentView !== 'undefined' && xxcurrentView === 19) go(10);
-        } else if (wasActive) {
-            pluginHandler.callPluginPage(left[0].id.replace('p19ph-', ''), left[0]);
-        }
-    };
-
-    obj.applyPermissions = function () {                      // hide what this user may not use (tab already built)
-        var ph = pluginHandler.itprofile, can = ph.elCan('runScan');
-        var b = document.getElementById('itprofRefreshBtn');
-        if (b) { b.disabled = !can; b.style.display = can ? '' : 'none'; }
-        var st = document.getElementById('itprofStatus');
-        if (st) {
-            if (!can) { st.innerHTML = 'You can view this tab, but you do not have permission to run scans on this device.'; st.setAttribute('data-perm', '1'); }
-            else if (st.getAttribute('data-perm')) { st.innerHTML = 'Ready.'; st.removeAttribute('data-perm'); }
-        }
-    };
-
-    obj.fitResults = function () {                            // let the result area use the room that is left in the window
-        var el = document.getElementById('itprofSummary');
-        if (!el || typeof window == 'undefined') return;
-        var top = el.getBoundingClientRect().top, room = Math.floor(window.innerHeight - top - 12);
-        el.style.maxHeight = Math.max(room, 240) + 'px';
-    };
-
-    // Draws a section's header buttons and body. Sections: 'sys' (System Information), 'sw' (Software checklist).
-    // editing = false: values as text; true: inputs, with save and cancel buttons.
-    obj.renderEditable = function (root, sec, editing) {
-        var ph = pluginHandler.itprofile, esc = ph.esc, m = root ? root._itp : null;
-        if (!m || (sec !== 'sys' && sec !== 'sw')) return;
-        var body = root.querySelector('[data-body="' + sec + '"]'), btns = root.querySelector('[data-btns="' + sec + '"]');
-        if (!body || !btns) return;
-        var svg = function (inner) { return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + '</svg>'; };
-        var icon = {
-            edit: svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>'),
-            save: svg('<polyline points="20 6 9 17 4 12"/>'),
-            cancel: svg('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>')
-        };
-        var label = (sec === 'sys') ? 'System Information' : 'Software Applications Installed';
-        var button = function (act, title) {
-            return '<button type="button" data-act="' + act + '" data-sec="' + sec + '" title="' + title + '" aria-label="' + title + ' - ' + label + '" '
-                + 'style="background:none; border:1px solid transparent; border-radius:3px; color:inherit; cursor:pointer; padding:2px 4px; line-height:0; opacity:0.75;">' + icon[act] + '</button>';
-        };
-        btns.innerHTML = editing ? (button('save', 'Save changes') + button('cancel', 'Cancel')) : button('edit', 'Edit');
-
-        var h, i, r;
-        if (sec === 'sys') {
-            h = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px 16px;">';
-            for (i = 0; i < m.sys.length; i++) {
-                r = m.sys[i];
-                h += '<div><b>' + esc(r.k) + ':</b> ' + (editing
-                    ? '<input type="text" data-i="' + i + '" value="' + esc(r.v) + '" style="width:58%; font-size:12px; padding:1px 4px; box-sizing:border-box;">'
-                    : (r.v ? ('<span' + (r.v !== r.o ? (' title="' + (r.o ? ('Edited. Scanned value: ' + esc(r.o)) : 'Edited. No value was scanned.') + '" style="border-bottom:1px dotted;"') : '') + '>' + esc(r.v) + '</span>')
-                           : '<i style="opacity:0.6;">Not available</i>')) + '</div>';
-            }
-        } else {
-            h = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:2px 12px;">';
-            for (i = 0; i < m.sw.length; i++) {
-                r = m.sw[i];
-                h += '<div><input type="checkbox" data-i="' + i + '" ' + (r.on ? 'checked ' : '') + (editing ? '' : 'disabled ') + '> ' + esc(r.name)
-                    + (editing ? (' <input type="text" data-v="' + i + '" value="' + esc(r.v) + '" placeholder="version / note" style="width:42%; font-size:12px; padding:1px 4px; box-sizing:border-box;">')
-                               : ((r.on && r.v) ? (' <span style="opacity:0.6;">(' + esc(r.v) + ')</span>') : '')) + '</div>';
-            }
-        }
-        body.innerHTML = h + '</div>';
-    };
-
-    // Ends editing of a section: save = keep what was typed, otherwise throw it away.
-    obj.commitEdit = function (root, sec, save) {
-        var ph = pluginHandler.itprofile, m = root ? root._itp : null;
-        if (!m || !m.editing || m.editing[sec] !== true) return;
-        if (save) {
-            var inputs = root.querySelectorAll('[data-body="' + sec + '"] input'), i, idx;
-            for (i = 0; i < inputs.length; i++) {
-                if (sec === 'sys') {
-                    idx = parseInt(inputs[i].getAttribute('data-i'), 10);
-                    if (m.sys[idx]) m.sys[idx].v = inputs[i].value;
-                } else if (inputs[i].type === 'checkbox') {
-                    idx = parseInt(inputs[i].getAttribute('data-i'), 10);
-                    if (m.sw[idx]) m.sw[idx].on = inputs[i].checked;
-                } else {
-                    idx = parseInt(inputs[i].getAttribute('data-v'), 10);
-                    if (m.sw[idx]) m.sw[idx].v = inputs[i].value.replace(/^\s+|\s+$/g, '');
-                }
-            }
-        }
-        m.editing[sec] = false;
-        ph.renderEditable(root, sec, false);
-    };
-
-    obj.onAccess = function (server, message) {
-        var ph = pluginHandler.itprofile;
-        if (message == null || typeof message.nodeid != 'string' || message.allowed == null || typeof message.allowed != 'object') return;
-        var nodeid = message.nodeid, allowed = message.allowed, key = JSON.stringify(allowed);
-        var tabOk = (allowed.deviceTab === true), scanOk = (tabOk && allowed.runScan === true);
-        ph._acc = ph._acc || {};
-        ph._refused = ph._refused || {};
-        var before = ph._acc[nodeid];
-
-        // One "no" is not enough to take away a tab or a scan result that is on screen: the server answers "no" on purpose
-        // whenever a permission lookup fails, and such a failure can be momentary. The earlier answer stays in force, the
-        // server is asked again in 3 seconds, and only a second "no" in a row is acted on.
-        var losing = (before != null && ((before.allowed.deviceTab === true && !tabOk) || (before.allowed.runScan === true && !scanOk)));
-        if (losing && !ph._refused[nodeid]) {
-            ph._refused[nodeid] = true;
-            setTimeout(function () { try { ph._accessAsked = null; ph.requestAccess(); } catch (e) { } }, 3000);
-            return;
-        }
-        delete ph._refused[nodeid];
-
-        ph._acc[nodeid] = { allowed: allowed, key: key, t: Date.now() };   // answers are kept per device until the next one
-        var known = Object.keys(ph._acc);
-        if (known.length > 50) delete ph._acc[known[0]];
-
-        // A scan result is never kept without the permission to scan.
-        if (ph._roots && !scanOk) delete ph._roots[nodeid];
-
-        if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != nodeid) return;
-        var shown = !!document.getElementById('p19ph-pluginItProfile');
-        if (!tabOk) { if (shown) ph.removeTab(); return; }                 // the tab permission is gone (twice in a row): take the tab out
-        if (shown && before != null && before.key === key) return;         // nothing changed
-        // Allowed. Put the tab back if it is missing (MeshCentral may just have rebuilt the tab bar) or apply the changed
-        // permission to it. A tab that is allowed is never torn down and rebuilt here, so nothing on it is lost and the
-        // page does not jump to another tab.
-        ph.onDeviceRefreshEnd();
-    };
-
-    // ==========================================
-    // Part 2: Server-side permissions (default: denied)
-    // ==========================================
-
-    obj.PERMISSIONS = {
-        deviceTab: { title: 'IT Profile: View the IT Profile tab on a device', desc: 'Lets the user open the IT Profile tab for devices they can access.', default: 'denied' },
-        runScan:   { title: 'IT Profile: Run an inventory scan', desc: 'Lets the user start a hardware/software inventory scan on the device and view or print the result. Also needs the tab permission.', default: 'denied' }
-    };
-    obj.REQUEST_TTL = 3 * 60 * 1000;               // a scan must answer within 3 minutes
-    obj.MAX_RESULT_CHARS = 2 * 1024 * 1024;        // an agent result larger than this is discarded
-    obj._pending = Object.create(null);            // reqid  -> { sid, uid, nodeid, t }   one entry per scan in flight
-    obj._busy = Object.create(null);               // nodeid -> reqid                     one scan per device at a time
-    obj._logged = Object.create(null);
-    obj._loggedCount = 0;
-    obj._permsRegistered = false;
-
-    // Throttled, sanitised console logging: nothing a browser or agent sent reaches the console raw.
-    obj.log = function (key, text) {
-        try {
-            var now = Date.now(), k = String(key).substring(0, 200);
-            if (obj._logged[k] != null && (now - obj._logged[k]) < 60000) return;
-            if (obj._loggedCount > 1000) { obj._logged = Object.create(null); obj._loggedCount = 0; }
-            if (obj._logged[k] == null) obj._loggedCount++;
-            obj._logged[k] = now;
-            console.log('IT Profile: ' + String(text).replace(/[^\x20-\x7e]/g, '?').substring(0, 300));
-        } catch (e) { }
-    };
-
-    obj.validNodeId = function (nodeid) {
-        return (typeof nodeid == 'string' && /^node\/[\w.-]*\/[\w@$+-]{8,100}$/.test(nodeid));
-    };
-
-    obj.permissionHost = function () {
-        var c = [obj.parent, obj.meshServer && obj.meshServer.pluginHandler];
-        for (var i = 0; i < c.length; i++) {
-            if (c[i] != null && typeof c[i].registerPermissions == 'function' && typeof c[i].getAccessPermissions == 'function') return c[i];
-        }
-        return null;
-    };
-
-    obj.registerPermissions = function () {
-        var host = obj.permissionHost();
-        if (host == null) return false;
-        try { host.registerPermissions('itprofile', obj.PERMISSIONS); }
-        catch (e) { obj.log('register', 'could not register plugin permissions: ' + ((e && e.message) || e)); return false; }
-        // Without a registration MeshCentral's getAccessPermissions answers "nothing" for everybody, administrators
-        // included. Check it is really there so that, if it is not, full administrators keep working (see canUse).
-        if (host.pluginPermissions != null && host.pluginPermissions['itprofile'] == null) return false;
-        return true;
-    };
-
-    // Resolves true / false. Fails closed: without a working permission system only full administrators pass.
-    obj.canUse = function (user, key, ctx) {
-        if (user == null) return Promise.resolve(false);
-        var admin = ((user.siteadmin >>> 0) === 0xFFFFFFFF);
-        var host = (obj._permsRegistered === true) ? obj.permissionHost() : null;
-        if (host == null) {
-            if (!admin) obj.log('noapi|' + user._id, 'refused "' + key + '" for ' + user._id + ': no working plugin permission API, only full administrators are allowed');
-            return Promise.resolve(admin);
-        }
-        try {
-            // ctx.meshid is always the mesh MeshCentral's database holds for the device (see authorize), never a browser value.
-            return Promise.resolve(host.getAccessPermissions('itprofile', user, ctx)).then(function (has) {
-                var ok = false;
-                if (typeof has == 'function') ok = (has(key) === true);
-                else if (Array.isArray(has)) ok = (has.indexOf(key) >= 0);
-                else if (has != null && typeof has == 'object') ok = (has[key] === true);
-                if (!ok) obj.log('deny|' + user._id + '|' + key + '|' + ctx.nodeid, 'refused "' + key + '" for ' + user._id + ' on ' + ctx.nodeid);
-                return ok;
-            }).catch(function (e) {
-                obj.log('throw|' + key, 'permission check failed, access denied: ' + ((e && e.message) || e));
-                return false;
+var mesh;
+var obj = this;
+
+/**
+ * Entry point called by the MeshCore engine for every plugin message.
+ *
+ * Only the plugin's own server-side request is accepted. MeshCentral can hand an agent a plugin
+ * message by two other routes that never pass the server-side permission check: a browser command
+ * flagged routeToNode, and the device console ("plugin itprofile ..."). Both are refused here.
+ */
+function consoleaction(args, rights, sessionid, parent) {
+    if (args != null && typeof args['_'] !== 'undefined') {
+        return 'IT Profile has no console commands. Use the IT Profile tab on the device.';
+    }
+
+    if (rights != null || sessionid != null || !isServerRequest(args)) {
+        return;
+    }
+
+    mesh = parent;
+
+    // Scans are heavy (PowerShell + WMI) and block this thread, so do not chain them back to back.
+    var now = new Date().getTime();
+
+    if (lastScanStart != 0 && (now - lastScanStart) < 5000) {
+        sendResult('inventoryError', false, null, 'A scan ran moments ago. Try again in a few seconds.', args.reqid);
+        return;
+    }
+
+    lastScanStart = now;
+    doGetInventory(args.reqid);
+}
+
+var lastScanStart = 0;
+
+/**
+ * True only for the request the plugin's server side builds after it has checked the user.
+ * That request carries a one-time reqid and none of the fields MeshCentral adds when it routes a
+ * browser command to the agent (userid, username, sessionid, rights).
+ */
+function isServerRequest(args) {
+    if (args == null || typeof args !== 'object') { return false; }
+    if (args.action !== 'plugin' || args.plugin !== 'itprofile' || args.pluginaction !== 'getInventory') { return false; }
+    if (typeof args.reqid !== 'string' || !/^[0-9a-f]{32}$/.test(args.reqid)) { return false; }
+    if (args.userid != null || args.username != null || args.sessionid != null || args.rights != null) { return false; }
+    return true;
+}
+
+/**
+ * Executes a PowerShell command synchronously using waitExit()
+ */
+function runPowerShell(command, callback) {
+    var Xerr = null;
+    var Xstdout = '';
+    var Xstderr = '';
+
+    try {
+        var child = require('child_process').execFile(
+            process.env['windir'] +
+            '\\system32\\WindowsPowerShell\\v1.0\\powershell.exe',
+            [
+                '-NoLogo',
+                '-NoProfile',
+                '-NonInteractive',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-Command',
+                '-'
+            ]
+        );
+
+        if (child && child.stdout) {
+            child.stdout.str = '';
+
+            child.stdout.on('data', function (chunk) {
+                this.str += chunk.toString();
             });
-        } catch (e) {
-            obj.log('throw|' + key, 'permission check failed, access denied: ' + ((e && e.message) || e));
-            return Promise.resolve(false);
         }
-    };
 
-    // Resolves { allowed: { deviceTab, runScan } }. This is the single decision point for everything the plugin does.
-    //  - the user is re-read from MeshCentral, so a deleted or changed account is seen at once
-    //  - the device and its mesh come from MeshCentral's database (GetNodeWithRights), not from the browser
-    //  - the user needs normal MeshCentral rights on the device AND the plugin permission
-    //  - scanning also needs the tab permission: you manage what you are allowed to view
-    obj.authorize = function (user, nodeid) {
-        var none = { deviceTab: false, runScan: false };
-        return new Promise(function (resolve) {
+        if (child && child.stderr) {
+            child.stderr.str = '';
+
+            child.stderr.on('data', function (chunk) {
+                this.str += chunk.toString();
+            });
+        }
+
+        /*
+         * Send the complete PowerShell script through stdin.
+         *
+         * Using "-" with -Command tells PowerShell to read
+         * the command/script from standard input.
+         */
+        if (child && child.stdin) {
+            child.stdin.write(command);
+            child.stdin.write('\r\nexit\r\n');
+        }
+
+        /*
+         * MeshCore uses waitExit() for synchronous child execution.
+         */
+        child.waitExit();
+
+        if (
+            child &&
+            child.stdout &&
+            typeof child.stdout.str === 'string'
+        ) {
+            Xstdout = child.stdout.str.trim();
+        }
+
+        if (
+            child &&
+            child.stderr &&
+            typeof child.stderr.str === 'string'
+        ) {
+            Xstderr = child.stderr.str.trim();
+        }
+
+        if (
+            child &&
+            typeof child.exitCode === 'number' &&
+            child.exitCode !== 0
+        ) {
+            Xerr = child.exitCode;
+        }
+
+        callback(Xerr, Xstdout, Xstderr);
+
+    } catch (e) {
+        callback(e, null, null);
+    }
+}
+
+/**
+ * Sends the result to the server. The server matches it to the request by reqid and to the device
+ * by the agent connection it arrived on, so nothing else identifies the requester here.
+ */
+function sendResult(action, success, data, message, reqid) {
+    mesh.SendCommand({
+        action: 'plugin',
+        plugin: 'itprofile',
+        pluginaction: action,
+        success: success,
+        data: data,
+        message: message,
+        reqid: reqid
+    });
+}
+
+/**
+ * Collects a full IT-asset inventory via PowerShell, matching the fields
+ * used on the "IT Inventory Profile" (SIDC-SS-F-ICT-013) form as closely
+ * as can be determined automatically.
+ *
+ * Fields that require a physical look at the machine
+ * (UPS, AVR/AVS, barcode scanner, cash drawer, document scanner,
+ * property tags, acquisition cost, etc.) are intentionally left
+ * for the technician to fill in on the client side.
+ *
+ * Individual queries use -ErrorAction SilentlyContinue so one missing
+ * WMI class (e.g. no monitor EDID) doesn't blank out the rest of the
+ * report; the outer try/catch is only a last-resort safety net.
+ */
+function doGetInventory(reqid) {
+    if (process.platform !== 'win32') {
+        sendResult(
+            'inventoryError',
+            false,
+            null,
+            'Platform not supported. Windows only.',
+            reqid
+        );
+
+        return;
+    }
+
+    var psCommand =
+        "$ProgressPreference = 'SilentlyContinue'; " +
+        "$WarningPreference = 'SilentlyContinue'; " +
+        "$ErrorActionPreference = 'SilentlyContinue'; " +
+
+        "try { " +
+
+        "$cs = Get-CimInstance Win32_ComputerSystem; " +
+        "$bios = Get-CimInstance Win32_BIOS; " +
+        "$enclosure = Get-CimInstance Win32_SystemEnclosure; " +
+        "$baseboard = Get-CimInstance Win32_BaseBoard; " +
+        "$os = Get-CimInstance Win32_OperatingSystem; " +
+
+        "$laptopChassis = @(8,9,10,11,12,14,18,21,30,31,32); " +
+        "$isLaptop = $false; " +
+
+        "foreach ($ct in $enclosure.ChassisTypes) { " +
+        "    if ($laptopChassis -contains $ct) { " +
+        "        $isLaptop = $true " +
+        "    } " +
+        "}; " +
+
+        "$builtType = if ($isLaptop) { 'Laptop' } else { 'System Unit' }; " +
+
+        "$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1; " +
+
+        "$cleanSerial = { " +
+        "    param($value) " +
+        "    $serial = ($value -as [string]).Trim(); " +
+        "    if (-not $serial -or $serial -match '^(?i:0+|N/?A|UNKNOWN|NONE|DEFAULT STRING|TO BE FILLED BY O\\.E\\.M\\.)$') { " +
+        "        return $null " +
+        "    } " +
+        "    return $serial " +
+        "}; " +
+
+        "$memModules = @( " +
+        "    Get-CimInstance Win32_PhysicalMemory | " +
+        "    ForEach-Object { " +
+        "        [PSCustomObject]@{ " +
+        "            capacityGB = [math]::Round($_.Capacity / 1GB, 2); " +
+        "            speedMHz = $_.Speed; " +
+        "            manufacturer = ($_.Manufacturer -as [string]).Trim(); " +
+        "            partNumber = ($_.PartNumber -as [string]).Trim(); " +
+        "            serialNumber = & $cleanSerial $_.SerialNumber; " +
+        "            bankLabel = $_.BankLabel; " +
+        "            deviceLocator = $_.DeviceLocator; " +
+        "            tag = $_.Tag; " +
+        "            formFactor = $_.FormFactor " +
+        "        } " +
+        "    } " +
+        "); " +
+
+        "$memTotalGB = if ($os -and $os.TotalVisibleMemorySize) { " +
+        "    [math]::Round(($os.TotalVisibleMemorySize / 1MB), 2) " +
+        "} else { " +
+        "    $null " +
+        "}; " +
+
+        "$diskDriveSerials = @{}; " +
+        "$getDiskSerials = @{}; " +
+
+        "try { " +
+        "    Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | " +
+        "    ForEach-Object { " +
+        "        $rawSerial = ([string]$_.SerialNumber).Trim(); " +
+        "        $adapterSerial = & $cleanSerial $_.AdapterSerialNumber; " +
+        "        $diskSerial = $null; " +
+
+        "        if ($rawSerial -match '^(?i:[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4,})\\.?$') { " +
+        "            if ($adapterSerial) { $diskSerial = $adapterSerial } " +
+        "        } else { " +
+        "            $diskSerial = & $cleanSerial $rawSerial; " +
+        "        } " +
+
+        "        if ($diskSerial) { " +
+        "            $diskDriveSerials[[string]$_.Index] = $diskSerial " +
+        "        } " +
+        "    } " +
+        "} catch {} ; " +
+
+        
+        "$storage = @( " +
+        "    Get-PhysicalDisk -ErrorAction SilentlyContinue | " +
+        "    ForEach-Object { " +
+        "        $rawSerial = ([string]$_.SerialNumber).Trim(); " +
+        "        $rawAdapterSerial = ([string]$_.AdapterSerialNumber).Trim(); " +
+        "        $adapterSerial = & $cleanSerial $rawAdapterSerial; " +
+        "        $physicalDiskSerial = & $cleanSerial $rawSerial; " +
+        "        $serial = $null; " +
+
+        "        if ($rawSerial -match '^(?i:[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4,})\\.?$') { " +
+        "            if ($adapterSerial) { " +
+        "                $serial = $adapterSerial " +
+        "            } " +
+        "            elseif ($diskDriveSerials.ContainsKey([string]$_.DeviceId)) { " +
+        "                $serial = $diskDriveSerials[[string]$_.DeviceId] " +
+        "            } " +
+        "            elseif ($getDiskSerials.ContainsKey([string]$_.DeviceId)) { " +
+        "                $serial = $getDiskSerials[[string]$_.DeviceId] " +
+        "            } " +
+        "        } " +
+        "        else { " +
+        "            $serial = $physicalDiskSerial " +
+        "        }; " +
+
+        "        [PSCustomObject]@{ " +
+        "            model = $_.FriendlyName; " +
+        "            sizeGB = [math]::Round($_.Size / 1GB, 2); " +
+        "            serialNumber = $serial; " +
+        "            mediaType = $_.MediaType; " +
+        "            busType = $_.BusType; " +
+        "            healthStatus = $_.HealthStatus " +
+        "        } " +
+        "    } " +
+        "); " +
+
+        "$video = @( " +
+        "    Get-CimInstance Win32_VideoController | " +
+        "    ForEach-Object { " +
+        "        [PSCustomObject]@{ " +
+        "            name = $_.Name; " +
+        "            vramGB = if ($_.AdapterRAM) { " +
+        "                [math]::Round($_.AdapterRAM / 1GB, 2) " +
+        "            } else { " +
+        "                $null " +
+        "            } " +
+        "        } " +
+        "    } " +
+        "); " +
+
+        "$optical = @( " +
+        "    Get-CimInstance Win32_CDROMDrive | " +
+        "    ForEach-Object { $_.Caption } " +
+        "); " +
+
+        "$keyboard = $null; " +
+        "$pointing = $null; " +
+
+        /*
+         * Keyboard detection.
+         *
+         * Detects:
+         * - Bluetooth
+         * - Wireless
+         * - 2.4GHz receivers
+         * - Logitech Unifying/Bolt receivers
+         */
+        "try { " +
+        "    $keyboardResults = @(); " +
+        "    $keyboards = @(Get-CimInstance Win32_Keyboard -ErrorAction SilentlyContinue); " +
+
+        "    foreach ($kbd in $keyboards) { " +
+        "        $name = if ($kbd.Description) { " +
+        "            [string]$kbd.Description " +
+        "        } else { " +
+        "            [string]$kbd.Name " +
+        "        }; " +
+
+        "        if (-not $name) { " +
+        "            $name = 'Keyboard' " +
+        "        }; " +
+
+        "        $deviceId = [string]$kbd.DeviceID; " +
+        "        $isWireless = $false; " +
+
+        "        if ($deviceId -match '(?i)^BTH|Bluetooth') { " +
+        "            $isWireless = $true " +
+        "        } " +
+
+        "        if (-not $isWireless) { " +
+        "            try { " +
+        "                $pnp = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | " +
+        "                Where-Object { " +
+        "                    $_.DeviceID -eq $deviceId -or " +
+        "                    ($_.PNPClass -eq 'Keyboard' -and $_.Name -eq $name) " +
+        "                } | " +
+        "                Select-Object -First 1; " +
+
+        "                if ($pnp) { " +
+        "                    if ( " +
+        "                        ([string]$pnp.DeviceID) -match '(?i)^BTH' -or " +
+        "                        ([string]$pnp.Name) -match '(?i)Bluetooth|Wireless|2\\.4.?G|Receiver|Unifying|Bolt' " +
+        "                    ) { " +
+        "                        $isWireless = $true " +
+        "                    } " +
+        "                } " +
+        "            } catch {} " +
+        "        } " +
+
+        "        if ($isWireless) { " +
+        "            $keyboardResults += ($name + ' (Wireless)'); " +
+        "        } else { " +
+        "            $keyboardResults += ($name + ' (Wired)'); " +
+        "        } " +
+        "    } " +
+
+        "    if ($keyboardResults.Count -gt 0) { " +
+        "        $keyboard = ($keyboardResults | Select-Object -Unique) -join ', '; " +
+        "    } else { " +
+        "        $keyboard = $null; " +
+        "    } " +
+        "} catch { " +
+        "    $keyboard = $null; " +
+        "}; " +
+
+        /*
+         * Mouse / pointing-device detection.
+         */
+        "try { " +
+        "    $mouseResults = @(); " +
+        "    $mice = @(Get-CimInstance Win32_PointingDevice -ErrorAction SilentlyContinue); " +
+
+        "    foreach ($mouse in $mice) { " +
+        "        $name = if ($mouse.Description) { " +
+        "            [string]$mouse.Description " +
+        "        } else { " +
+        "            [string]$mouse.Name " +
+        "        }; " +
+
+        "        if (-not $name) { " +
+        "            $name = 'Pointing Device' " +
+        "        }; " +
+
+        "        $deviceId = [string]$mouse.DeviceID; " +
+        "        $isWireless = $false; " +
+
+        "        if ($deviceId -match '(?i)^BTH|Bluetooth') { " +
+        "            $isWireless = $true " +
+        "        } " +
+
+        "        if (-not $isWireless) { " +
+        "            try { " +
+        "                $pnp = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | " +
+        "                Where-Object { " +
+        "                    $_.DeviceID -eq $deviceId -or " +
+        "                    ($_.PNPClass -eq 'Mouse' -and $_.Name -eq $name) " +
+        "                } | " +
+        "                Select-Object -First 1; " +
+
+        "                if ($pnp) { " +
+        "                    if ( " +
+        "                        ([string]$pnp.DeviceID) -match '(?i)^BTH' -or " +
+        "                        ([string]$pnp.Name) -match '(?i)Bluetooth|Wireless|2\\.4.?G|Receiver|Unifying|Bolt' " +
+        "                    ) { " +
+        "                        $isWireless = $true " +
+        "                    } " +
+        "                } " +
+        "            } catch {} " +
+        "        } " +
+
+        "        if ($isWireless) { " +
+        "            $mouseResults += ($name + ' (Wireless)'); " +
+        "        } else { " +
+        "            $mouseResults += ($name + ' (Wired)'); " +
+        "        } " +
+        "    } " +
+
+        "    if ($mouseResults.Count -gt 0) { " +
+        "        $pointing = ($mouseResults | Select-Object -Unique) -join ', '; " +
+        "    } else { " +
+        "        $pointing = $null; " +
+        "    } " +
+        "} catch { " +
+        "    $pointing = $null; " +
+        "}; " +
+
+        "$monitors = @(); " +
+
+        "try { " +
+        "    $edids = @(Get-CimInstance WmiMonitorID -Namespace root\\wmi); " +
+
+        "    foreach ($m in $edids) { " +
+        "        $mfg = -join ( " +
+        "            $m.ManufacturerName | " +
+        "            Where-Object { $_ -ne 0 } | " +
+        "            ForEach-Object { [char]$_ } " +
+        "        ); " +
+
+        "        $nm = -join ( " +
+        "            $m.UserFriendlyName | " +
+        "            Where-Object { $_ -ne 0 } | " +
+        "            ForEach-Object { [char]$_ } " +
+        "        ); " +
+
+        "        $sn = -join ( " +
+        "            $m.SerialNumberID | " +
+        "            Where-Object { $_ -ne 0 } | " +
+        "            ForEach-Object { [char]$_ } " +
+        "        ); " +
+
+        "        $monitors += [PSCustomObject]@{ " +
+        "            manufacturer = $mfg; " +
+        "            model = $nm; " +
+        "            serialNumber = $sn " +
+        "        } " +
+        "    } " +
+        "} catch {} ; " +
+
+        "$printers = @( " +
+        "    Get-CimInstance Win32_Printer | " +
+        "    ForEach-Object { $_.Name } " +
+        "); " +
+
+        "$externalDrives = @(); " +
+
+        "try { " +
+        "    Get-Disk | " +
+        "    Where-Object { $_.BusType -eq 'USB' } | " +
+        "    ForEach-Object { " +
+        "        $externalDrives += [PSCustomObject]@{ " +
+        "            model = $_.FriendlyName; " +
+        "            sizeGB = [math]::Round($_.Size / 1GB, 2); " +
+        "            serialNumber = & $cleanSerial $_.SerialNumber " +
+        "        } " +
+        "    } " +
+        "} catch {} ; " +
+
+        "$webcam = @( " +
+        "    Get-CimInstance Win32_PnPEntity | " +
+        "    Where-Object { $_.Name -match 'camera|webcam' } | " +
+        "    ForEach-Object { $_.Name } | " +
+        "    Select-Object -Unique " +
+        "); " +
+
+        "$audioDevices = @( " +
+        "    Get-CimInstance Win32_SoundDevice | " +
+        "    ForEach-Object { $_.Name } " +
+        "); " +
+
+        "$builtCategory = if ($os -and $os.ProductType -eq 1) { " +
+        "    'Terminal' " +
+        "} else { " +
+        "    'Server' " +
+        "}; " +
+
+        "$procArch = if ([Environment]::Is64BitOperatingSystem) { " +
+        "    '64-based' " +
+        "} else { " +
+        "    '86-based' " +
+        "}; " +
+
+        "$osSystemType = if ($os) { " +
+        "    $os.OSArchitecture " +
+        "} else { " +
+        "    $null " +
+        "}; " +
+
+        /*
+         * Windows Product Key
+         *
+         * Uses the supplied Get-ProductKey algorithm based on
+         * DigitalProductId instead of OA3xOriginalProductKey.
+         */
+        "$productKey = $null; " +
+
+        "function Get-ProductKey { " +
+        "    [cmdletbinding()] " +
+
+        "    Param ( " +
+        "        [parameter(ValueFromPipeLine=$True,ValueFromPipeLineByPropertyName=$True)] " +
+        "        [Alias('CN','__Server','IPAddress','Server')] " +
+        "        [string[]]$Computername = $Env:Computername " +
+        "    ) " +
+
+        "    Begin { " +
+        "        $map='BCDFGHJKMPQRTVWXY2346789'; " +
+        "        $hklm=2147483650; " +
+        "        $regPath='Software\\Microsoft\\Windows NT\\CurrentVersion'; " +
+        "        $regValue='DigitalProductId' " +
+        "    } " +
+
+        "    Process { " +
+        "        ForEach ($Computer in $Computername) { " +
+
+        "            If (Test-Connection -ComputerName $Computer -Count 1 -Quiet) { " +
+
+        "                Try { " +
+        "                    $OS = Get-WmiObject " +
+        "                        -ComputerName $Computer " +
+        "                        Win32_OperatingSystem " +
+        "                        -ErrorAction Stop " +
+        "                } Catch { " +
+        "                    $OS = New-Object PSObject -Property @{ " +
+        "                        Caption = $_.Exception.Message; " +
+        "                        Version = $_.Exception.Message " +
+        "                    } " +
+        "                } " +
+
+        "                Try { " +
+        "                    $remoteReg = [WMIClass]( " +
+        "                        '\\\\' + $Computer + '\\root\\default:stdRegProv' " +
+        "                    ); " +
+
+        "                    $data = $remoteReg.GetBinaryValue( " +
+        "                        $hklm, " +
+        "                        $regPath, " +
+        "                        $regValue " +
+        "                    ); " +
+
+        "                    $value = ($data.uValue)[51..66]; " +
+        "                    $ProductKey = ''; " +
+
+        "                    for ($i = 24; $i -ge 0; $i--) { " +
+        "                        $r = 0; " +
+
+        "                        for ($j = 14; $j -ge 1; $j--) { " +
+        "                            $r = ($r * 256) + $value[$j]; " +
+        "                            $value[$j] = [math]::Floor([double]($r / 24)); " +
+        "                            $r = $r % 24 " +
+        "                        }; " +
+
+        "                        $ProductKey = $map[$r] + $ProductKey; " +
+
+        "                        if (($i % 5) -eq 0 -and $i -ne 0) { " +
+        "                            $ProductKey = '-' + $ProductKey " +
+        "                        } " +
+        "                    } " +
+
+        "                } Catch { " +
+        "                    $ProductKey = $_.Exception.Message " +
+        "                } " +
+
+        "                New-Object PSObject -Property @{ " +
+        "                    Computername = $Computer; " +
+        "                    ProductKey = $ProductKey; " +
+        "                    OSDescription = $OS.Caption; " +
+        "                    OSVersion = $OS.Version " +
+        "                } " +
+
+        "            } else { " +
+
+        "                New-Object PSObject -Property @{ " +
+        "                    Computername = $Computer; " +
+        "                    ProductKey = 'Unreachable'; " +
+        "                    OSDescription = 'Unreachable'; " +
+        "                    OSVersion = 'Unreachable' " +
+        "                } " +
+        "            } " +
+        "        } " +
+        "    } " +
+        "} " +
+
+        "$productKeyResult = @( " +
+        "    Get-ProductKey -Computername $env:COMPUTERNAME | " +
+        "    Select-Object -First 1 " +
+        "); " +
+
+        "if ( " +
+        "    $productKeyResult -and " +
+        "    $productKeyResult[0].ProductKey -and " +
+        "    $productKeyResult[0].ProductKey -notin @('Unreachable') " +
+        ") { " +
+        "    $productKey = $productKeyResult[0].ProductKey " +
+        "} else { " +
+        "    $productKey = 'Not retrievable - check Settings > Activation' " +
+        "}; " +
+
+        "$physicalAdapters = @( " +
+        "    Get-NetAdapter -Physical -ErrorAction SilentlyContinue " +
+        "); " +
+
+        "$hasWifi = @( " +
+        "    $physicalAdapters | " +
+        "    Where-Object { " +
+        "        $_.NdisPhysicalMedium -eq 9 -or " +
+        "        $_.Name -match 'wi-?fi|wireless' -or " +
+        "        $_.InterfaceDescription -match 'wi-?fi|wireless' " +
+        "    } " +
+        ").Count -gt 0; " +
+
+        "$hasLan = @( " +
+        "    $physicalAdapters | " +
+        "    Where-Object { " +
+        "        ($_.MediaType -eq '802.3' -or $_.NdisPhysicalMedium -eq 14) -and " +
+        "        $_.Name -notmatch 'wi-?fi|wireless' -and " +
+        "        $_.InterfaceDescription -notmatch 'wi-?fi|wireless' " +
+        "    } " +
+        ").Count -gt 0; " +
+
+        "$connectionTypes = @(); " +
+
+        "if ($hasWifi) { " +
+        "    $connectionTypes += 'WiFi' " +
+        "}; " +
+
+        "if ($hasLan) { " +
+        "    $connectionTypes += 'LAN' " +
+        "}; " +
+
+        "$connType = if ($connectionTypes.Count) { " +
+        "    $connectionTypes -join ' / ' " +
+        "} else { " +
+        "    'Not detected' " +
+        "}; " +
+
+        "$activeAdapter = " +
+        "    Get-NetIPConfiguration | " +
+        "    Where-Object { " +
+        "        $_.IPv4DefaultGateway -ne $null -and " +
+        "        $_.NetAdapter.Status -eq 'Up' " +
+        "    } | " +
+        "    Select-Object -First 1; " +
+
+        "$ipv4 = $null; " +
+        "$gateway = $null; " +
+        "$dns = $null; " +
+        "$subnet = $null; " +
+
+        "if ($activeAdapter) { " +
+        "    $ipv4 = ( " +
+        "        $activeAdapter.IPv4Address | " +
+        "        Select-Object -First 1 " +
+        "    ).IPAddress; " +
+
+        "    $gateway = ( " +
+        "        $activeAdapter.IPv4DefaultGateway | " +
+        "        Select-Object -First 1 " +
+        "    ).NextHop; " +
+
+        "    $dns = ( " +
+        "        $activeAdapter.DNSServer | " +
+        "        Where-Object { $_.AddressFamily -eq 2 } | " +
+        "        Select-Object -First 1 " +
+        "    ).ServerAddresses -join ', '; " +
+
+        "    $prefixLen = ( " +
+        "        $activeAdapter.IPv4Address | " +
+        "        Select-Object -First 1 " +
+        "    ).PrefixLength; " +
+
+        "    if ($prefixLen) { " +
+        "        $subnet = ( " +
+        "            [System.Net.IPAddress]( " +
+        "                [math]::Pow(2,32) - " +
+        "                [math]::Pow(2,32-$prefixLen) " +
+        "            ) " +
+        "        ).IPAddressToString " +
+        "    } " +
+        "}; " +
+
+        "$loginName = if ($cs) { " +
+        "    $cs.UserName " +
+        "} else { " +
+        "    $null " +
+        "}; " +
+
+        "if (-not $loginName) { " +
+        "    $loginName = $env:USERNAME " +
+        "}; " +
+
+        "$localUsers = @(); " +
+
+        "try { " +
+        "    $admins = @( " +
+        "        Get-LocalGroupMember -Group 'Administrators' -ErrorAction Stop | " +
+        "        ForEach-Object { $_.Name } " +
+        "    ); " +
+
+        "    Get-LocalUser | " +
+        "    Where-Object { $_.Enabled -eq $true } | " +
+        "    ForEach-Object { " +
+        "        $isAdmin = $admins -contains ( " +
+        "            $env:COMPUTERNAME + '\\' + $_.Name " +
+        "        ); " +
+
+        "        $localUsers += [PSCustomObject]@{ " +
+        "            name = $_.Name; " +
+        "            isAdmin = $isAdmin " +
+        "        } " +
+        "    } " +
+        "} catch {} ; " +
+
+        "$usbStorage = 'Enabled'; " +
+
+        "try { " +
+        "    $usbStart = ( " +
+        "        Get-ItemProperty " +
+        "            -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\USBSTOR' " +
+        "            -Name Start " +
+        "            -ErrorAction Stop " +
+        "    ).Start; " +
+
+        "    if ($usbStart -eq 4) { " +
+        "        $usbStorage = 'Disabled' " +
+        "    } " +
+        "} catch {} ; " +
+
+        "$windowsImageDate = if ($os -and $os.InstallDate) { " +
+        "    $os.InstallDate.ToString('yyyy-MM-dd') " +
+        "} else { " +
+        "    $null " +
+        "}; " +
+
+        "$restorePointDate = $null; " +
+
+        "try { " +
+        "    $rp = " +
+        "        Get-ComputerRestorePoint | " +
+        "        Sort-Object CreationTime -Descending | " +
+        "        Select-Object -First 1; " +
+
+        "    if ($rp) { " +
+        "        $restorePointDate = " +
+        "            $rp.ConvertToDateTime($rp.CreationTime).ToString('yyyy-MM-dd HH:mm:ss') " +
+        "    } " +
+        "} catch {} ; " +
+
+        "$uninstallPaths = @( " +
+        "    'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', " +
+        "    'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', " +
+        "    'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' " +
+        "); " +
+
+        "$installedRaw = @(); " +
+
+        "foreach ($p in $uninstallPaths) { " +
+        "    try { " +
+        "        $items = Get-ItemProperty $p -ErrorAction SilentlyContinue; " +
+
+        "        foreach ($i in $items) { " +
+        "            if ($i.DisplayName) { " +
+        "                $installedRaw += [PSCustomObject]@{ " +
+        "                    name = [string]$i.DisplayName; " +
+        "                    version = [string]$i.DisplayVersion " +
+        "                } " +
+        "            } " +
+        "        } " +
+        "    } catch {} " +
+        "}; " +
+
+        "$installedRaw = @( " +
+        "    $installedRaw | " +
+        "    Sort-Object name -Unique " +
+        "); " +
+
+        "$checklist = @( " +
+        "    'Visual Basic 6(Manual Check)', " +
+        "    'AnyDesk', " +
+        "    'Google Chrome', " +
+        "    'Foxit PDF Reader', " +
+        "    'HWiNFO', " +
+        "    'WPS', " +
+        "    'Zoom', " +
+        "    '7-Zip', " +
+        "    'Hamachi', " +
+        "    'MySQL Connector', " +
+        "    'Google Drive', " +
+        "    'pCloud', " +
+        "    'MySQL Tools', " +
+        "    'MySQL Server', " +
+        "    'SmartPSS', " +
+        "    'Viber', " +
+        "    'WhatsApp', " +
+        "    'SIDConnect', " +
+        "    'FortiClient', " +
+        "    'Wazuh', " +
+        "    'MySQL Connector Net', " +
+        "    'Microsoft Access Database Engine', " +
+        "    'SAP Crystal Reports Runtime', " +
+        "    'DigitalPersona' " +
+        "); " +
+
+        "$checklistResult = @{}; " +
+
+        "foreach ($item in $checklist) { " +
+        "    $found = " +
+        "        $installedRaw | " +
+        "        Where-Object { $_.name -match [Regex]::Escape($item) } | " +
+        "        Select-Object -First 1; " +
+
+        "    $checklistResult[$item] = if ($found) { " +
+        "        $found.version " +
+        "    } else { " +
+        "        $null " +
+        "    } " +
+        "}; " +
+
+        "$result = @{ " +
+
+        "    builtType = $builtType; " +
+
+        "    manufacturer = if ($cs) { " +
+        "        $cs.Manufacturer " +
+        "    } else { " +
+        "        $null " +
+        "    }; " +
+
+        "    model = if ($cs) { " +
+        "        $cs.Model " +
+        "    } else { " +
+        "        $null " +
+        "    }; " +
+
+        "    serialNumber = if ($bios) { " +
+        "        $bios.SerialNumber " +
+        "    } else { " +
+        "        $null " +
+        "    }; " +
+
+        "    biosVersion = if ($bios) { " +
+        "        $bios.SMBIOSBIOSVersion " +
+        "    } else { " +
+        "        $null " +
+        "    }; " +
+
+        "    motherboard = @{ " +
+        "        manufacturer = if ($baseboard) { " +
+        "            $baseboard.Manufacturer " +
+        "        } else { " +
+        "            $null " +
+        "        }; " +
+
+        "        product = if ($baseboard) { " +
+        "            $baseboard.Product " +
+        "        } else { " +
+        "            $null " +
+        "        }; " +
+
+        "        serialNumber = if ($baseboard) { " +
+        "            $baseboard.SerialNumber " +
+        "        } else { " +
+        "            $null " +
+        "        } " +
+        "    }; " +
+
+        "    cpu = @{ " +
+        "        name = if ($cpu) { " +
+        "            $cpu.Name " +
+        "        } else { " +
+        "            $null " +
+        "        }; " +
+
+        "        manufacturer = if ($cpu) { " +
+        "            $cpu.Manufacturer " +
+        "        } else { " +
+        "            $null " +
+        "        }; " +
+
+        "        cores = if ($cpu) { " +
+        "            $cpu.NumberOfCores " +
+        "        } else { " +
+        "            $null " +
+        "        }; " +
+
+        "        logicalProcessors = if ($cpu) { " +
+        "            $cpu.NumberOfLogicalProcessors " +
+        "        } else { " +
+        "            $null " +
+        "        } " +
+        "    }; " +
+
+        "    memoryModules = $memModules; " +
+        "    memoryTotalGB = $memTotalGB; " +
+        "    storage = $storage; " +
+        "    video = $video; " +
+        "    optical = $optical; " +
+        "    keyboard = $keyboard; " +
+        "    pointingDevice = $pointing; " +
+        "    monitors = $monitors; " +
+        "    printers = $printers; " +
+        "    externalDrives = $externalDrives; " +
+        "    webcam = $webcam; " +
+        "    audioDevices = $audioDevices; " +
+
+        "    builtCategory = $builtCategory; " +
+        "    processorType = $procArch; " +
+
+        "    operatingSystem = if ($os) { " +
+        "        $os.Caption " +
+        "    } else { " +
+        "        $null " +
+        "    }; " +
+
+        "    osVersion = if ($os) { " +
+        "        $os.Version " +
+        "    } else { " +
+        "        $null " +
+        "    }; " +
+
+        "    productKey = $productKey; " +
+        "    systemType = $osSystemType; " +
+        "    ipv4Address = $ipv4; " +
+        "    subnetMask = $subnet; " +
+        "    defaultGateway = $gateway; " +
+        "    preferredDNS = $dns; " +
+        "    connectionType = $connType; " +
+
+        "    computerName = if ($cs) { " +
+        "        $cs.Name " +
+        "    } else { " +
+        "        $null " +
+        "    }; " +
+
+        "    loginName = $loginName; " +
+        "    localUsers = $localUsers; " +
+        "    usbStorage = $usbStorage; " +
+        "    windowsImageDate = $windowsImageDate; " +
+        "    restorePointDate = $restorePointDate; " +
+        "    installedSoftwareChecklist = $checklistResult; " +
+        "    installedSoftwareAll = $installedRaw; " +
+        "    collectedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') " +
+
+        "}; " +
+
+        "$result | ConvertTo-Json -Compress -Depth 6; " +
+
+        "} catch { " +
+        "    $errorResult = @{ " +
+        "        error = $_.Exception.Message; " +
+        "        collectedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') " +
+        "    }; " +
+
+        "    $errorResult | ConvertTo-Json -Compress -Depth 6; " +
+        "    exit 0; " +
+        "}";
+
+    runPowerShell(psCommand, function (err, stdout, stderr) {
+        var data = null;
+        var isSuccess = false;
+
+        if (stdout && stdout.length > 0) {
             try {
-                var web = obj.meshServer.webserver, live = (user != null && web.users) ? web.users[user._id] : null;
-                if (live == null || !obj.validNodeId(nodeid)) { resolve({ allowed: none }); return; }
-                var domains = (obj.meshServer.config && obj.meshServer.config.domains) || {};
-                var domain = domains[live.domain] || { id: live.domain };
-                web.GetNodeWithRights(domain, live, nodeid, function (node, rights) {
-                    try {
-                        if (node == null || typeof node.meshid != 'string' || !rights) {
-                            obj.log('rights|' + live._id + '|' + nodeid, 'refused ' + live._id + ' on ' + nodeid + ': no MeshCentral rights on the device');
-                            resolve({ allowed: none }); return;
-                        }
-                        var ctx = { nodeid: nodeid, meshid: node.meshid }, keys = Object.keys(obj.PERMISSIONS);
-                        Promise.all(keys.map(function (k) { return obj.canUse(live, k, ctx); })).then(function (r) {
-                            var allowed = {};
-                            keys.forEach(function (k, i) { allowed[k] = (r[i] === true); });
-                            allowed.runScan = (allowed.runScan && allowed.deviceTab);
-                            resolve({ allowed: allowed });
-                        }, function () { resolve({ allowed: none }); });
-                    } catch (e) { resolve({ allowed: none }); }
-                });
-            } catch (e) { resolve({ allowed: none }); }
-        });
-    };
-
-    // ==========================================
-    // Part 3: Server-side message routing. Everything a browser or an agent sends passes through serveraction().
-    // ==========================================
-
-    obj.sendAccess = function (ws, nodeid, allowed) {
-        try { ws.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'onAccess', nodeid: nodeid, allowed: allowed })); } catch (e) { }
-    };
-
-    obj.sendError = function (ws, nodeid, text) {
-        try { ws.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', message: text, nodeid: nodeid })); } catch (e) { }
-    };
-
-    obj.finish = function (reqid) {                 // closes a request: it can be answered once
-        var e = obj._pending[reqid];
-        delete obj._pending[reqid];
-        if (e != null && obj._busy[e.nodeid] === reqid) delete obj._busy[e.nodeid];
-        return e;
-    };
-
-    obj.prune = function () {
-        var now = Date.now();
-        Object.keys(obj._pending).forEach(function (k) { if ((now - obj._pending[k].t) > obj.REQUEST_TTL) obj.finish(k); });
-    };
-
-    obj.startScan = function (user, ws, nodeid) {
-        return obj.authorize(user, nodeid).then(function (r) {
-            if (r.allowed.runScan !== true) { obj.sendAccess(ws, nodeid, r.allowed); return; }   // refused: the tab learns it has no access
-            var sid = ws.sessionId, agent = obj.meshServer.webserver.wsagents[nodeid];
-            if (typeof sid != 'string' || agent == null || agent.dbNodeKey !== nodeid) { obj.sendError(ws, nodeid, 'Agent is offline or disconnected.'); return; }
-            obj.prune();
-            if (obj._busy[nodeid] != null) { obj.sendError(ws, nodeid, 'A scan is already running on this device. Wait for it to finish.'); return; }
-            var reqid = crypto.randomBytes(16).toString('hex');
-            obj._pending[reqid] = { sid: sid, uid: user._id, nodeid: nodeid, t: Date.now() };
-            obj._busy[nodeid] = reqid;
-            try {
-                // The agent is told nothing about who asked: only the one-time id it must echo back.
-                agent.send(JSON.stringify({ action: 'plugin', plugin: 'itprofile', pluginaction: 'getInventory', reqid: reqid }));
+                data = JSON.parse(stdout);
+                isSuccess = !!(data && !data.error);
             } catch (e) {
-                obj.finish(reqid);
-                obj.sendError(ws, nodeid, 'Could not reach the agent.');
-                return;
+                // Parsing failed
             }
-            console.log('IT Profile: scan started by ' + String(user._id).replace(/[^\x20-\x7e]/g, '?') + ' on ' + nodeid);
-        });
-    };
+        }
 
-    // Agent results are delivered only to the session that asked, only once, only from the device that was asked,
-    // and only while that user still holds the permissions.
-    obj.fromAgent = function (command, agent) {
-        var kind = command.pluginaction;
-        if (kind !== 'inventoryData' && kind !== 'inventoryError') return;      // an agent can only answer, never start anything
-        if (typeof command.reqid != 'string' || !/^[0-9a-f]{32}$/.test(command.reqid)) return;
-        var e = obj._pending[command.reqid];
-        if (e == null) { obj.log('stray|' + agent.dbNodeKey, 'dropped an agent result with no matching request (device ' + agent.dbNodeKey + ')'); return; }
-        if (e.nodeid !== agent.dbNodeKey) { obj.log('wrongnode|' + agent.dbNodeKey, 'dropped a result sent by device ' + agent.dbNodeKey + ' for a request made to ' + e.nodeid); return; }
-        obj.finish(command.reqid);
-        if ((Date.now() - e.t) > obj.REQUEST_TTL) return;
-
-        var response = { action: 'plugin', plugin: 'itprofile', nodeid: e.nodeid };
-        if (kind === 'inventoryData' && command.success === true && command.data != null && typeof command.data == 'object') {
-            response.method = 'loadInventoryData'; response.data = command.data;
+        if (isSuccess) {
+            sendResult(
+                'inventoryData',
+                true,
+                data,
+                null,
+                reqid
+            );
         } else {
-            response.method = 'loadInventoryError';
-            response.message = (typeof command.message == 'string') ? command.message.substring(0, 2000) : 'The agent did not return inventory data.';
-        }
-        var text = JSON.stringify(response);
-        if (text.length > obj.MAX_RESULT_CHARS) {
-            text = JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', nodeid: e.nodeid, message: 'The agent result was too large and was discarded.' });
-        }
+            var errorDetails = 'PowerShell Execution Failed. ';
 
-        var web = obj.meshServer.webserver;
-        obj.authorize(web.users ? web.users[e.uid] : null, e.nodeid).then(function (r) {
-            var ws = web.wssessions2 ? web.wssessions2[e.sid] : null;
-            if (ws == null || (ws.userid != null && ws.userid !== e.uid)) return;
-            if (r.allowed.runScan === true) { try { ws.send(text); } catch (x) { } }
-            else obj.sendAccess(ws, e.nodeid, r.allowed);                       // permission was revoked while the scan ran
-        });
-    };
+            if (err) {
+                errorDetails += 'Exit Code: ' + err + ' | ';
+            }
 
-    obj.fromBrowser = function (command, session) {
-        var nodeid = command.nodeid, ws = session.ws, user = session.user;
-        if (!obj.validNodeId(nodeid)) return;
-        if (command.pluginaction === 'checkAccess') {
-            var now = Date.now(), prev = ws._itprofileCheck;
-            if (prev != null && prev.nodeid === nodeid && (now - prev.t) < 2000) return;   // throttle: same session, same device
-            ws._itprofileCheck = { nodeid: nodeid, t: now };
-            obj.authorize(user, nodeid).then(function (r) { obj.sendAccess(ws, nodeid, r.allowed); });
-            return;
+            if (stderr) {
+                errorDetails += 'StdErr: ' + stderr + ' | ';
+            }
+
+            if (stdout) {
+                errorDetails += 'StdOut: ' + stdout;
+            }
+
+            sendResult(
+                'inventoryError',
+                false,
+                null,
+                errorDetails.substring(0, 2000),
+                reqid
+            );
         }
-        if (command.pluginaction === 'getInventory') { obj.startScan(user, ws, nodeid); return; }
-        if (command.pluginaction === 'inventoryData' || command.pluginaction === 'inventoryError') {
-            obj.log('spoof|' + user._id, 'ignored an agent-only message sent by a browser session of ' + user._id);
-        }
-        // every other action from a browser is ignored
-    };
+    });
+}
 
-    obj.serveraction = function (command, myparent, grandparent) {
-        try {
-            if (command == null || command.plugin !== 'itprofile' || myparent == null) return;
-            if (typeof myparent.dbNodeKey == 'string') { obj.fromAgent(command, myparent); return; }              // a connected agent
-            if (myparent.user != null && myparent.ws != null) { obj.fromBrowser(command, myparent); return; }     // a logged-in browser session
-        } catch (e) { obj.log('error', 'serveraction error: ' + ((e && e.message) || e)); }
-    };
-
-    return obj;
+/**
+ * Expose functions to the MeshCore engine
+ */
+module.exports = {
+    consoleaction: consoleaction
 };

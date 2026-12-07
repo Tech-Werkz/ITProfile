@@ -40,7 +40,7 @@ ITProfile/
 
 ## Using the IT Profile tab
 
-- **Scan Device** collects the inventory. The result stays on screen until you scan again or refresh the browser page: it survives MeshCentral's own device refreshes, the browser tab being in the background, and switching to another device and back (the ten most recent devices are kept; a scan that finishes while another device is open is waiting in its own device's tab). It is dropped if your permission is taken away.
+- **Scan Device** collects the inventory. The result stays on screen until you scan again or refresh the browser page: it survives MeshCentral's own device refreshes, the browser tab being in the background, and switching to another device and back (the ten most recent devices are kept; a scan that finishes while another device is open is waiting in its own device's tab). It is dropped if your permission is taken away. While a scan runs the **Scan Device** button stays off and the status line counts the seconds; a rescan keeps the earlier result on screen until the new one arrives, and a failed scan leaves it in place and reports the error in the status line.
 - **Edit.** The pencil next to **System Information** and **Software Applications Installed** makes those values editable. Use the check button (or Enter) to save and the cross (or Escape) to cancel. Edited values are underlined; hover to see the scanned value. Hardware specifications are edited by clicking them. The long "All detected installed programs" list is read-only.
 - **Print / Export Form** prints what is on screen, including your edits, the record details and the sign-off names.
 - Nothing you type or edit is sent to the server or stored; it lives in the browser page until it is refreshed.
@@ -111,6 +111,8 @@ If a scan fails or returns incomplete information:
 2. Restart MeshCentral after any plugin update.
 3. Run `itprofile-debug.ps1` locally on the affected Windows endpoint as an administrator. It is a readable diagnostic version of the endpoint collection script and shows PowerShell errors directly.
 4. Check that CIM/WMI queries such as `Get-CimInstance Win32_PhysicalMemory` and `Get-PhysicalDisk` work on the endpoint.
+
+If a scan never returns, the tab says so after 3 minutes and the device is free again; one scan per device runs at a time, and a second request meanwhile gets "A scan is already running on this device". The MeshCentral server console then shows `IT Profile: scan on <device> got no answer within 180 s and was released`, or `released a scan on <device>: the device reconnected` when the agent connection dropped during the scan. The scan runs in PowerShell on the agent's single thread (the agent does nothing else until it ends), so a query that hangs on the endpoint holds the agent up; running `itprofile-debug.ps1` locally and timing it shows how long the scan really takes on that device.
 
 If someone is refused unexpectedly, look for the `IT Profile: refused ...` lines in the MeshCentral server console (each reason is logged once a minute per user and device), and send them along when asking for help. Scan starts are logged too (`IT Profile: scan started by ...`).
 

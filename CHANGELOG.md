@@ -1,3 +1,15 @@
+## 1.1.5
+
+### Fixed
+
+- **"A scan is already running on this device" after a scan that seemed to stop.** That message appears only while the server is still waiting for the device's answer to an earlier scan. Two things made it show up, and both are fixed:
+  - **The Scan Device button came back on in the middle of a scan.** MeshCentral refreshes the device page often, and every refresh switched the button on again. A second click sent a second request, the server refused it, and the refusal replaced what was on screen. The button now stays off until the scan ends (result, error or time-out), the status line counts the seconds, and a click while a scan is running is ignored.
+  - **A scan the device never answered locked the device without a word.** The server now releases a scan when the device has reconnected (the old request can never be answered), and cancels one that got no answer within 3 minutes, telling the user who asked ("The device did not answer within 3 minutes ..."). Before, the device stayed locked until the next scan attempt after the 3 minutes, with no message. The tab also lets go by itself after 190 seconds if no message arrives.
+- **A refused or failed scan no longer takes the result away.** The "already running" notice, and any other scan error, now appears in the status line when a result is on screen; the result and everything typed into it stay. Clicking Scan Device no longer clears the earlier result either: it is replaced when the new result arrives. The "already running" notice says how long ago the other scan started.
+- Server console lines when a scan is released: `scan on <device> got no answer within 180 s and was released` and `released a scan on <device>: the device reconnected`.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
 ## 1.1.4
 
 ### Fixed
