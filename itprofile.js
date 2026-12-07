@@ -113,21 +113,25 @@ module.exports.itprofile = function (parent) {
                 event.preventDefault();
 
                 var p = pluginHandler.itprofile;
-                // The server checks again; this only avoids sending a request that is certain to be refused.
-                if (!p.elCan('deviceTab') || !p.elCan('runScan')) return;
-                if (typeof currentNode === 'undefined' || currentNode == null || !currentNode._id) { p.loadInventoryError(null, { message: 'No device selected.' }); return; }
-
-                var root = document.getElementById('itprofRoot');
-                if (!root || root._scanning) return;                 // one scan at a time per tab, however often the page is refreshed meanwhile
-                // An earlier result, with everything typed into it, stays on screen until the new result replaces it.
-                if (!root._itp) QH('itprofSummary', '');
-                p.setScanning(root, true);                           // Scan button off, status line counts the seconds, gives up after 190 s
-
+                // A click that cannot start a scan says why in the status line; it never does nothing at all.
+                var say = function (text) { var st = document.getElementById('itprofStatus'); if (st) { st.style.color = '#d9534f'; st.textContent = text; } };
                 try {
+                    if (typeof p.elCan != 'function' || typeof p.setScanning != 'function') { say('Scan not started: this browser page has an old copy of the plugin. Restart MeshCentral, then hard-refresh the page (Ctrl+F5).'); return; }
+                    // The server checks again; this only avoids sending a request that is certain to be refused.
+                    if (!p.elCan('deviceTab') || !p.elCan('runScan')) { say('Scan not started: the server has not confirmed your permission for this device yet. Wait a few seconds and try again.'); return; }
+                    if (typeof currentNode === 'undefined' || currentNode == null || !currentNode._id) { p.loadInventoryError(null, { message: 'No device selected.' }); return; }
+
+                    var root = document.getElementById('itprofRoot');
+                    if (!root) { say('Scan not started: the IT Profile tab is not on screen. Open it again.'); return; }
+                    if (root._scanning) return;                      // one scan at a time per tab, however often the page is refreshed meanwhile
+                    // An earlier result, with everything typed into it, stays on screen until the new result replaces it.
+                    if (!root._itp) QH('itprofSummary', '');
+                    p.setScanning(root, true);                       // Scan button off, status line counts the seconds, gives up after 190 s
                     meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'getInventory', nodeid: currentNode._id });
                 } catch (err) {
-                    p.loadInventoryError(null, { message: 'Could not send the request: ' + (err && err.message ? err.message : String(err)) });
-                    return;
+                    try { if (typeof p.setScanning == 'function') p.setScanning(document.getElementById('itprofRoot'), false); } catch (e2) { }
+                    say('Scan not started: ' + (err && err.message ? err.message : String(err)));
+                    try { p.applyPermissions(); } catch (e3) { }
                 }
             }, false);
             window.addEventListener('resize', function () { try { pluginHandler.itprofile.fitResults(); } catch (e) { } }, false);
@@ -630,10 +634,10 @@ module.exports.itprofile = function (parent) {
         if (!on) return;
         var b = root.querySelector('#itprofRefreshBtn'), st0 = root.querySelector('#itprofStatus');
         if (b) b.disabled = true;
-        if (st0) { st0.style.color = ''; st0.removeAttribute('data-perm'); }
+        if (st0) { st0.style.color = ''; st0.removeAttribute('data-perm'); st0.textContent = 'Scanning endpoint for inventory data... 0 s (the first run can take a minute while WMI/CIM queries complete.)'; }
         root._tick = setInterval(function () {
             var secs = Math.round((Date.now() - root._scanning) / 1000), st = root.querySelector('#itprofStatus');
-            if (!root._scanning || !ph._roots || ph._roots[root._nodeid] !== root) { clearInterval(root._tick); root._tick = null; return; }   // finished, or the tab was dropped
+            if (!root._scanning || !ph._roots || ph._roots[root._nodeid] !== root) { clearInterval(root._tick); root._tick = null; root._scanning = 0; return; }   // finished, or the tab was dropped
             if (secs > 190) {
                 ph.setScanning(root, false);
                 if (st) { st.style.color = '#d9534f'; st.textContent = 'No answer from the device within 3 minutes. Check that it is online, then scan again.'; }

@@ -1,3 +1,13 @@
+## 1.1.6
+
+### Fixed
+
+- **The status line stayed on "Ready." after clicking Scan Device.** Since 1.1.5 it changed only when the seconds counter made its first tick, a second after the click; it now changes at the moment of the click.
+- **A click that could not start a scan did nothing, with no word.** It now says why in the status line: the server has not confirmed the permission for this device yet, the IT Profile tab is not on screen, this browser page has an old copy of the plugin (restart MeshCentral and hard-refresh), or the error that stopped the scan from starting. The Scan Device button is switched back on after such an error.
+- A tab dropped while a scan was running can no longer be left marked as scanning.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
 ## 1.1.5
 
 ### Fixed
