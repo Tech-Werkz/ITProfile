@@ -1,3 +1,17 @@
+## 1.1.4
+
+### Fixed
+
+- **The scan result no longer disappears on its own.** It stays on screen, with everything typed or edited in it, until you scan again or refresh the browser page. Four things could take it away, or close the tab and send you back to the General tab:
+  - **One failed permission check was enough.** The server answers "no" whenever a permission lookup fails, even for a moment, and the tab dropped the result at the first "no". Now the earlier answer stays in force, the server is asked again after 3 seconds, and the tab and result are removed only after a second "no" in a row. A real revoke therefore applies within about 15 seconds instead of 10.
+  - **Permission answers no longer run out after 60 seconds.** No answers arrive while the browser tab is in the background, so after a minute away the next MeshCentral refresh did not put the tab back, and the result was gone from view. The latest answer now stands until the next one replaces it (every 10 seconds while the page is visible, at once when you come back to the browser tab).
+  - **A tab that is only missing is put back, not torn down.** When an answer arrived just after MeshCentral had rebuilt the tab bar, the plugin removed the tab, which also closed the Plugins view and jumped to the General tab. It now puts the tab back as it was. The tab is removed only when the tab permission is really gone.
+  - **A result that finishes while the tab is not on screen is no longer thrown away.** Scan results and scan errors are stored in the tab of the device they belong to, even if the tab bar is being rebuilt or another device is open, and are there when you come back.
+- The scroll position of the result is kept when MeshCentral rebuilds the tab bar.
+- The status line after a scan now says that the result stays until you scan again or refresh the page.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
 ## 1.1.3
 
 ### Changed

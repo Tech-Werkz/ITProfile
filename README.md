@@ -40,7 +40,7 @@ ITProfile/
 
 ## Using the IT Profile tab
 
-- **Scan Device** collects the inventory. The result stays on screen until you refresh the browser page: it survives MeshCentral's own device refreshes and switching to another device and back (the ten most recent devices are kept). It is dropped if your permission is taken away, and a new scan replaces it.
+- **Scan Device** collects the inventory. The result stays on screen until you scan again or refresh the browser page: it survives MeshCentral's own device refreshes, the browser tab being in the background, and switching to another device and back (the ten most recent devices are kept; a scan that finishes while another device is open is waiting in its own device's tab). It is dropped if your permission is taken away.
 - **Edit.** The pencil next to **System Information** and **Software Applications Installed** makes those values editable. Use the check button (or Enter) to save and the cross (or Escape) to cancel. Edited values are underlined; hover to see the scanned value. Hardware specifications are edited by clicking them. The long "All detected installed programs" list is read-only.
 - **Print / Export Form** prints what is on screen, including your edits, the record details and the sign-off names.
 - Nothing you type or edit is sent to the server or stored; it lives in the browser page until it is refreshed.
@@ -58,7 +58,7 @@ The plugin registers two permissions with MeshCentral's plugin permission system
 
 Grant them in MeshCentral's permissions dialog at the global, device group or device level. The most specific level wins (device, then device group, then global, then the default of *denied*); "inherited" falls through to the next level. A user also needs normal MeshCentral rights on the device; the plugin permission does not replace them. Full site administrators always pass, as everywhere in MeshCentral.
 
-A user without the tab permission does not see the IT Profile tab at all: it is never added to the device page, and the **Plugins** entry in the device top bar stays hidden unless another plugin adds a tab. The tab appears once the server confirms the permission (usually within a second of opening the device). Changes apply while a Windows device is open (within about 10 seconds, about 30 seconds after a refusal) without a page reload: a newly granted user gets the tab, and a revoked user loses the tab and any scan result on screen.
+A user without the tab permission does not see the IT Profile tab at all: it is never added to the device page, and the **Plugins** entry in the device top bar stays hidden unless another plugin adds a tab. The tab appears once the server confirms the permission (usually within a second of opening the device). Changes apply while a Windows device is open, without a page reload: a newly granted user gets the tab (within about 10 seconds, about 30 seconds after a refusal), and a revoked user loses the tab and any scan result on screen (within about 15 seconds). A revoke is acted on only after two refusals in a row, a few seconds apart, so one failed permission check does not take away a result someone is working on.
 
 ### What is enforced, and what is not
 
