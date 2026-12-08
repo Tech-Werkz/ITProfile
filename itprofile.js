@@ -79,7 +79,7 @@ module.exports.itprofile = function (parent) {
             + '<div style="padding:6px 10px;" id="itprofRoot">'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
             + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.1.9</span></span>'
-            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.2.0</span></span>'
+            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.3.0</span></span>'
             + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
             + '    <button id="itprofPrintBtn" type="button" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
             + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
@@ -523,11 +523,24 @@ module.exports.itprofile = function (parent) {
             return;
         }
 
+        // The visible result is authoritative for printing. MeshCentral can rebuild a tab element after a
+        // scan, so never make exporting depend on a private property remaining on that particular element.
+        var summary = root.querySelector ? root.querySelector('#itprofSummary') : document.getElementById('itprofSummary');
+        if (!summary || !summary.querySelector || !summary.querySelector('table')) {
+            note('Nothing to print yet. Run a scan first.');
+            return;
+        }
+
+        // Commit model-backed edits when the model is available. If it is not, the cloned form values below
+        // still preserve exactly what the user can see and has typed.
         var m = root._itp;
-        if ((!m || !m.d) && ph._profiles && root._nodeid) m = ph._profiles[root._nodeid];
         if (!m || !m.d) { note('Nothing to print yet. Run a scan first.'); return; }
-        // Reattach the recovered model so subsequent edits and prints use the same persisted scan state.
-        if (root._itp !== m) root._itp = m;
+        if ((!m || !m.d) && ph._profiles && root._nodeid) m = ph._profiles[root._nodeid];
+        if (m && m.d) {
+            if (root._itp !== m) root._itp = m;
+            ph.commitEdit(root, 'sys', true);
+            ph.commitEdit(root, 'sw', true);
+        }
 
         // Preserve pending edits in the same in-memory result that survives MeshCentral tab rebuilds.
         ph.commitEdit(root, 'sys', true);
@@ -546,15 +559,33 @@ module.exports.itprofile = function (parent) {
             for (var c = 0; c < cells.length; c++) {
                 var inp = cells[c].querySelector('input, textarea');
                 cellVals.push(esc(inp ? inp.value : (cells[c].textContent || cells[c].innerText || '')));
+        // Make a print-only snapshot of the visible result. DOM properties hold live form values, while
+        // innerHTML alone would otherwise retain stale/default values for inputs and textareas.
+        var printedSummary = summary.cloneNode(true), fields = printedSummary.querySelectorAll('input, textarea, select'), i;
+        for (i = 0; i < fields.length; i++) {
+            var field = fields[i], replacement = document.createElement('span'), value;
+            if (field.type === 'checkbox') value = field.checked ? '☑' : '☐';
+            else value = (field.value == null) ? '' : String(field.value);
+            replacement.appendChild(document.createTextNode(value));
+            if (field.type === 'checkbox') replacement.style.marginRight = '4px';
+            else {
+                replacement.style.whiteSpace = 'pre-wrap';
+                replacement.style.minHeight = '1em';
             }
             hwRowsPrintHtml += '<tr><td>' + cellVals.join('</td><td>') + '</td></tr>';
+            if (field.parentNode) field.parentNode.replaceChild(replacement, field);
         }
 
         var sysPrintHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px;">';
         for (var sIdx = 0; sIdx < m.sys.length; sIdx++) {
             sysPrintHtml += '<div><b>' + esc(m.sys[sIdx].k) + ':</b> ' + (m.sys[sIdx].v ? esc(m.sys[sIdx].v) : '<i>Not available</i>') + '</div>';
+        var buttons = printedSummary.querySelectorAll('[data-btns], button');
+        for (i = buttons.length - 1; i >= 0; i--) {
+            if (buttons[i].parentNode) buttons[i].parentNode.removeChild(buttons[i]);
         }
         sysPrintHtml += '</div>';
+        var details = printedSummary.querySelectorAll('details');
+        for (i = 0; i < details.length; i++) details[i].open = true;
 
         var softwareChecklistHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:2px 12px;">';
         for (var wIdx = 0; wIdx < m.sw.length; wIdx++) {
@@ -577,8 +608,12 @@ module.exports.itprofile = function (parent) {
             + '</td><td><b>Evaluated by:</b> ' + val('itprofSignEvaluated') + '</td></tr></table>';
 
         var printHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>IT Inventory Profile - ' + esc(d.computerName) + '</title>'
+        var titleName = (m && m.d && m.d.computerName) ? m.d.computerName : 'Device';
+        var printHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>IT Inventory Profile - ' + esc(titleName) + '</title>'
             + '<style>@page{margin:12mm;}body{font-family:Arial,sans-serif;font-size:12px;margin:0;}table{width:100%;border-collapse:collapse;margin-bottom:16px;}'
             + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;vertical-align:top;}h1{font-size:18px;}h2{font-size:14px;margin-top:20px;}</style></head><body>'
+            + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;vertical-align:top;}h1{font-size:18px;}h2{font-size:14px;margin-top:20px;}'
+            + 'details>div{display:block !important;max-height:none !important;overflow:visible !important;}</style></head><body>'
             + '<h1>IT Inventory Profile (SIDC-SS-F-ICT-013)</h1>'
             + '<table><tr><td><b>Date of Profiling:</b> ' + val('itprofDate') + '</td><td><b>Control No.:</b> ' + val('itprofControlNo') + '</td></tr>'
             + '<tr><td><b>Name of User:</b> ' + val('itprofUserName') + '</td><td><b>Dept./Branch:</b> ' + val('itprofDept') + '</td></tr></table>'
@@ -588,6 +623,7 @@ module.exports.itprofile = function (parent) {
             + '<h2>System Information</h2>' + sysPrintHtml
             + '<h2>Software Applications Installed</h2>' + softwareChecklistHtml + allSoftwarePrintHtml
             + '<h2>Sign-off</h2>' + signoffPrintHtml
+            + printedSummary.innerHTML
             + '</body></html>';
 
         // window.open() and print() remain in this click call stack. That is important because popup blockers

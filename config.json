@@ -1,7 +1,7 @@
 {
   "name": "IT Profile",
   "shortName": "itprofile",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "HenryTech",
   "description": "IT Inventory plugin.",
   "hasAdminPanel": false,
