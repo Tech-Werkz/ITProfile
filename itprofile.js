@@ -78,7 +78,6 @@ module.exports.itprofile = function (parent) {
         var html = ''
             + '<div style="padding:6px 10px;" id="itprofRoot">'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
-            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.1.9</span></span>'
             + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.3.0</span></span>'
             + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
             + '    <button id="itprofPrintBtn" type="button" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
@@ -99,7 +98,6 @@ module.exports.itprofile = function (parent) {
         builtRoot._nodeid = currentNode._id;
         ph._roots[currentNode._id] = builtRoot;
         var ids = Object.keys(ph._roots);
-        if (ids.length > 10) delete ph._roots[ids[0]];                                     // keep the ten most recent devices
         if (ids.length > 10) {
             var discarded = ids[0];
             delete ph._roots[discarded];
@@ -534,7 +532,6 @@ module.exports.itprofile = function (parent) {
         // Commit model-backed edits when the model is available. If it is not, the cloned form values below
         // still preserve exactly what the user can see and has typed.
         var m = root._itp;
-        if (!m || !m.d) { note('Nothing to print yet. Run a scan first.'); return; }
         if ((!m || !m.d) && ph._profiles && root._nodeid) m = ph._profiles[root._nodeid];
         if (m && m.d) {
             if (root._itp !== m) root._itp = m;
@@ -542,23 +539,11 @@ module.exports.itprofile = function (parent) {
             ph.commitEdit(root, 'sw', true);
         }
 
-        // Preserve pending edits in the same in-memory result that survives MeshCentral tab rebuilds.
-        ph.commitEdit(root, 'sys', true);
-        ph.commitEdit(root, 'sw', true);
-
-        var d = m.d, installed = Array.isArray(d.installedSoftwareAll) ? d.installedSoftwareAll : [];
         function val(id) {
             var el = root.querySelector ? root.querySelector('#' + id) : document.getElementById(id);
             return el ? esc(el.value) : '';
         }
 
-        var rowsForPrint = root.querySelectorAll('#itprofSummary table tbody tr');
-        var hwRowsPrintHtml = '';
-        for (var i = 0; i < rowsForPrint.length; i++) {
-            var cells = rowsForPrint[i].querySelectorAll('td'), cellVals = [];
-            for (var c = 0; c < cells.length; c++) {
-                var inp = cells[c].querySelector('input, textarea');
-                cellVals.push(esc(inp ? inp.value : (cells[c].textContent || cells[c].innerText || '')));
         // Make a print-only snapshot of the visible result. DOM properties hold live form values, while
         // innerHTML alone would otherwise retain stale/default values for inputs and textareas.
         var printedSummary = summary.cloneNode(true), fields = printedSummary.querySelectorAll('input, textarea, select'), i;
@@ -572,57 +557,24 @@ module.exports.itprofile = function (parent) {
                 replacement.style.whiteSpace = 'pre-wrap';
                 replacement.style.minHeight = '1em';
             }
-            hwRowsPrintHtml += '<tr><td>' + cellVals.join('</td><td>') + '</td></tr>';
             if (field.parentNode) field.parentNode.replaceChild(replacement, field);
         }
 
-        var sysPrintHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px;">';
-        for (var sIdx = 0; sIdx < m.sys.length; sIdx++) {
-            sysPrintHtml += '<div><b>' + esc(m.sys[sIdx].k) + ':</b> ' + (m.sys[sIdx].v ? esc(m.sys[sIdx].v) : '<i>Not available</i>') + '</div>';
         var buttons = printedSummary.querySelectorAll('[data-btns], button');
         for (i = buttons.length - 1; i >= 0; i--) {
             if (buttons[i].parentNode) buttons[i].parentNode.removeChild(buttons[i]);
         }
-        sysPrintHtml += '</div>';
         var details = printedSummary.querySelectorAll('details');
         for (i = 0; i < details.length; i++) details[i].open = true;
 
-        var softwareChecklistHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:2px 12px;">';
-        for (var wIdx = 0; wIdx < m.sw.length; wIdx++) {
-            var item = m.sw[wIdx];
-            softwareChecklistHtml += '<div>' + (item.on ? '&#9745;' : '&#9744;') + ' ' + esc(item.name)
-                + (item.on && item.v ? (' <span style="opacity:0.6;">(' + esc(item.v) + ')</span>') : '') + '</div>';
-        }
-        softwareChecklistHtml += '</div>';
-
-        var allSoftwarePrintHtml = '<div style="font-size:12px; margin-top:6px;"><b>All detected installed programs (' + installed.length + ')</b>';
-        for (var asPrintIdx = 0; asPrintIdx < installed.length; asPrintIdx++) {
-            var printSw = installed[asPrintIdx] || {};
-            allSoftwarePrintHtml += '<div>' + esc(printSw.name)
-                + (printSw.version ? (' <span style="opacity:0.6;">v' + esc(printSw.version) + '</span>') : '') + '</div>';
-        }
-        allSoftwarePrintHtml += '</div>';
-
-        var signoffPrintHtml = '<table><tr><td><b>Profiled by:</b> ' + val('itprofSignProfiled')
-            + '</td><td><b>Accepted by:</b> ' + val('itprofSignAccepted')
-            + '</td><td><b>Evaluated by:</b> ' + val('itprofSignEvaluated') + '</td></tr></table>';
-
-        var printHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>IT Inventory Profile - ' + esc(d.computerName) + '</title>'
         var titleName = (m && m.d && m.d.computerName) ? m.d.computerName : 'Device';
         var printHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>IT Inventory Profile - ' + esc(titleName) + '</title>'
             + '<style>@page{margin:12mm;}body{font-family:Arial,sans-serif;font-size:12px;margin:0;}table{width:100%;border-collapse:collapse;margin-bottom:16px;}'
-            + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;vertical-align:top;}h1{font-size:18px;}h2{font-size:14px;margin-top:20px;}</style></head><body>'
             + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;vertical-align:top;}h1{font-size:18px;}h2{font-size:14px;margin-top:20px;}'
             + 'details>div{display:block !important;max-height:none !important;overflow:visible !important;}</style></head><body>'
             + '<h1>IT Inventory Profile (SIDC-SS-F-ICT-013)</h1>'
             + '<table><tr><td><b>Date of Profiling:</b> ' + val('itprofDate') + '</td><td><b>Control No.:</b> ' + val('itprofControlNo') + '</td></tr>'
             + '<tr><td><b>Name of User:</b> ' + val('itprofUserName') + '</td><td><b>Dept./Branch:</b> ' + val('itprofDept') + '</td></tr></table>'
-            + '<h2>Computer Hardware Information</h2>'
-            + '<table><thead><tr><th>Component</th><th>Specifications</th><th>Property No./Serial</th><th>Acquisition Date</th><th>Acquisition Cost</th></tr></thead>'
-            + '<tbody>' + hwRowsPrintHtml + '</tbody></table>'
-            + '<h2>System Information</h2>' + sysPrintHtml
-            + '<h2>Software Applications Installed</h2>' + softwareChecklistHtml + allSoftwarePrintHtml
-            + '<h2>Sign-off</h2>' + signoffPrintHtml
             + printedSummary.innerHTML
             + '</body></html>';
 
@@ -873,7 +825,6 @@ module.exports.itprofile = function (parent) {
 
         // A scan result is never kept without the permission to scan.
         if (!scanOk) {
-        if (ph._roots && !scanOk) delete ph._roots[nodeid];
             if (ph._roots) delete ph._roots[nodeid];
             if (ph._profiles) delete ph._profiles[nodeid];
         }
@@ -1126,3 +1077,4 @@ module.exports.itprofile = function (parent) {
 
     return obj;
 };
+
