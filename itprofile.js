@@ -60,6 +60,7 @@ module.exports.itprofile = function (parent) {
         // The tab's page is therefore kept in memory per device (results, edits and typed fields included) and put
         // back here. It lasts until the browser page is refreshed, or until the permission is taken away.
         ph._roots = ph._roots || {};
+        ph._profiles = ph._profiles || {};       // model backup, keyed by device; cleared with the root on permission loss
         var page = document.getElementById('pluginItProfile'), live = document.getElementById('itprofRoot'), kept = ph._roots[currentNode._id];
         if (!page) return;
         if (live && live === kept) { ph.applyPermissions(); ph.fitResults(); return; }     // still on screen
@@ -78,6 +79,7 @@ module.exports.itprofile = function (parent) {
             + '<div style="padding:6px 10px;" id="itprofRoot">'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
             + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.1.9</span></span>'
+            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.2.0</span></span>'
             + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
             + '    <button id="itprofPrintBtn" type="button" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
             + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
@@ -98,6 +100,11 @@ module.exports.itprofile = function (parent) {
         ph._roots[currentNode._id] = builtRoot;
         var ids = Object.keys(ph._roots);
         if (ids.length > 10) delete ph._roots[ids[0]];                                     // keep the ten most recent devices
+        if (ids.length > 10) {
+            var discarded = ids[0];
+            delete ph._roots[discarded];
+            delete ph._profiles[discarded];
+        }                                                                                   // keep the ten most recent devices
         ph.applyPermissions();
         ph.fitResults();
 
@@ -400,6 +407,10 @@ module.exports.itprofile = function (parent) {
         // The data and the edits live on the tab's root element, which is kept across MeshCentral's tab-bar rebuilds.
         if (rootEl) {
             rootEl._itp = { d: d, sys: sysModel, sw: swModel, editing: { sys: false, sw: false } };
+            // MeshCentral may reattach a tab root between the scan response and a later button click.
+            // Keep the same model per device as a fallback; it is removed whenever scan permission is removed.
+            ph._profiles = ph._profiles || {};
+            ph._profiles[rootEl._nodeid] = rootEl._itp;
             ph.renderEditable(rootEl, 'sys', false);
             ph.renderEditable(rootEl, 'sw', false);
         }
@@ -513,7 +524,10 @@ module.exports.itprofile = function (parent) {
         }
 
         var m = root._itp;
+        if ((!m || !m.d) && ph._profiles && root._nodeid) m = ph._profiles[root._nodeid];
         if (!m || !m.d) { note('Nothing to print yet. Run a scan first.'); return; }
+        // Reattach the recovered model so subsequent edits and prints use the same persisted scan state.
+        if (root._itp !== m) root._itp = m;
 
         // Preserve pending edits in the same in-memory result that survives MeshCentral tab rebuilds.
         ph.commitEdit(root, 'sys', true);
@@ -822,7 +836,11 @@ module.exports.itprofile = function (parent) {
         if (known.length > 50) delete ph._acc[known[0]];
 
         // A scan result is never kept without the permission to scan.
+        if (!scanOk) {
         if (ph._roots && !scanOk) delete ph._roots[nodeid];
+            if (ph._roots) delete ph._roots[nodeid];
+            if (ph._profiles) delete ph._profiles[nodeid];
+        }
 
         if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != nodeid) return;
         var shown = !!document.getElementById('p19ph-pluginItProfile');
@@ -1072,4 +1090,3 @@ module.exports.itprofile = function (parent) {
 
     return obj;
 };
-

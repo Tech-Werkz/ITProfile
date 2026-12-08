@@ -1,3 +1,12 @@
+## 1.2.0
+
+### Fixed
+Fixed false nothing to print yet on print 
+Caches each scan model per device.
+Restores that model before printing if MeshCentral reattached/rebuilt the tab DOM.
+Clears both the DOM state and cache when scan permission is revoked.
+Retains the prior delegated click and popup/iframe printing fixes.
+
 ## 1.1.9
 
 ### Fixed
