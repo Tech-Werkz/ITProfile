@@ -1,3 +1,14 @@
+## 1.1.9
+
+### Fixed
+Added delegated Print / Export click wiring that survives MeshCentral tab rebuilds/restored results.
+Removed fragile per-element onclick wiring.
+Scoped form data, hardware rows, status, and permission checks to the active preserved profile root.
+Kept popup opening and print() synchronous with the click.
+Replaced the hidden delayed iframe fallback with an off-screen iframe printed synchronously.
+Preserved scan-result persistence, editable-field commits, and permission gating.
+Bumped displayed plugin version to v1.1.9.
+
 ## 1.1.8
 
 ### Added

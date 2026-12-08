@@ -77,9 +77,9 @@ module.exports.itprofile = function (parent) {
         var html = ''
             + '<div style="padding:6px 10px;" id="itprofRoot">'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
-            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.1.8</span></span>'
+            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.1.9</span></span>'
             + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
-            + '    <button id="itprofPrintBtn" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
+            + '    <button id="itprofPrintBtn" type="button" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
             + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
             + '  </div>'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; margin-bottom:6px; font-size:12px; background: rgba(128,128,128,0.1); padding:4px 8px; border-radius:4px; border:1px solid rgba(128,128,128,0.2);">'
@@ -143,6 +143,31 @@ module.exports.itprofile = function (parent) {
             // coming back to the browser tab: ask at once, so a revoke is noticed without waiting for the next poll
             document.addEventListener('visibilitychange', function () {
                 try { if (!document.hidden) { pluginHandler.itprofile._accessAsked = null; pluginHandler.itprofile.requestAccess(); } } catch (e) { }
+            }, false);
+        }
+
+        // MeshCentral can replace or restore this tab's DOM. Delegate printing from document so the
+        // Print / Export control always works for both freshly drawn and persisted scan results.
+        if (!document._itprofilePrintHandler) {
+            document._itprofilePrintHandler = true;
+            document.addEventListener('click', function (event) {
+                var btn = event ? (event.target || event.srcElement) : null;
+                while (btn && btn !== document && btn.id !== 'itprofPrintBtn') btn = btn.parentNode;
+                if (!btn || btn === document) return;
+                if (event.preventDefault) event.preventDefault();
+                if (btn.disabled) return;
+
+                var root = btn;
+                while (root && root !== document && root.id !== 'itprofRoot') root = root.parentNode;
+                if (!root || root === document) return;
+
+                try {
+                    pluginHandler.itprofile.buildPrintable(root);
+                } catch (err) {
+                    var st = root.querySelector ? root.querySelector('#itprofStatus') : document.getElementById('itprofStatus');
+                    if (st) st.style.color = '#d9534f';
+                    if (st) st.textContent = 'Cannot print: ' + ((err && err.message) ? err.message : String(err));
+                }
             }, false);
         }
     };
@@ -379,17 +404,10 @@ module.exports.itprofile = function (parent) {
             ph.renderEditable(rootEl, 'sw', false);
         }
 
+        // The document-level handler is used rather than an element onclick assignment: MeshCentral can
+        // replace or restore the tab DOM after a device refresh. Keep the permission gate on the button too.
         var pBtn = rootEl.querySelector('#itprofPrintBtn');
-        if (pBtn) {
-            pBtn.disabled = false;
-            pBtn.onclick = function () {
-                var ph3 = pluginHandler.itprofile;
-                try { ph3.buildPrintable(); } catch (err) {
-                    var st3 = document.getElementById('itprofStatus');
-                    if (st3) { st3.style.color = '#d9534f'; st3.textContent = 'Cannot print: ' + (err && err.message ? err.message : String(err)); }
-                }
-            };
-        }
+        if (pBtn) pBtn.disabled = !ph.elCan('deviceTab', rootEl._nodeid) || !ph.elCan('runScan', rootEl._nodeid);
 
         if (summaryEl) {
             summaryEl.onclick = function (event) {
@@ -469,44 +487,55 @@ module.exports.itprofile = function (parent) {
     };
 
 
-    obj.buildPrintable = function () {
+    obj.buildPrintable = function (root) {
         var ph = pluginHandler.itprofile, esc = ph.esc;
-        // The click is acknowledged in the status line at once, and a print that cannot happen says why; it never does
-        // nothing at all. Each message goes away by itself and the status line gets its earlier text back.
-        var stEl = document.getElementById('itprofStatus'), origText = stEl ? stEl.textContent : '', origColor = stEl ? stEl.style.color : '';
+        if (!root || root.id !== 'itprofRoot') root = document.getElementById('itprofRoot');
+
+        var stEl = root && root.querySelector ? root.querySelector('#itprofStatus') : document.getElementById('itprofStatus');
+        var origText = stEl ? stEl.textContent : '', origColor = stEl ? stEl.style.color : '';
         function say(text, red, ms) {
             if (!stEl) return;
-            stEl.style.color = red ? '#d9534f' : ''; stEl.textContent = text;
-            setTimeout(function () { if (stEl.textContent === text) { stEl.textContent = origText; stEl.style.color = origColor; } }, ms);
+            stEl.style.color = red ? '#d9534f' : '';
+            stEl.textContent = text;
+            setTimeout(function () {
+                if (stEl.textContent === text) {
+                    stEl.textContent = origText;
+                    stEl.style.color = origColor;
+                }
+            }, ms);
         }
         function note(text) { say(text, true, 10000); }
-        say('Preparing the printout... If no print dialog or window appears, allow pop-ups for this site.', false, 8000);
-        if (!ph.elCan('deviceTab') || !ph.elCan('runScan')) { note('Cannot print: the server has not confirmed your permission for this device yet. Wait a few seconds and try again.'); return; }
-        var root = document.getElementById('itprofRoot'), m = root ? root._itp : null;
-        if (!m) { note('Nothing to print yet. Run a scan first.'); return; }
-        // whatever is still being edited becomes part of the printout
+
+        if (!root) { note('Cannot print: the IT Profile tab is not available. Open it again and retry.'); return; }
+        if (!ph.elCan('deviceTab', root._nodeid) || !ph.elCan('runScan', root._nodeid)) {
+            note('Cannot print: the server has not confirmed your permission for this device yet. Wait a few seconds and try again.');
+            return;
+        }
+
+        var m = root._itp;
+        if (!m || !m.d) { note('Nothing to print yet. Run a scan first.'); return; }
+
+        // Preserve pending edits in the same in-memory result that survives MeshCentral tab rebuilds.
         ph.commitEdit(root, 'sys', true);
         ph.commitEdit(root, 'sw', true);
-        var d = m.d;
 
+        var d = m.d, installed = Array.isArray(d.installedSoftwareAll) ? d.installedSoftwareAll : [];
         function val(id) {
-            var el = document.getElementById(id);
+            var el = root.querySelector ? root.querySelector('#' + id) : document.getElementById(id);
             return el ? esc(el.value) : '';
         }
 
-        var rowsForPrint = document.querySelectorAll('#itprofSummary table tbody tr');
+        var rowsForPrint = root.querySelectorAll('#itprofSummary table tbody tr');
         var hwRowsPrintHtml = '';
         for (var i = 0; i < rowsForPrint.length; i++) {
-            var cells = rowsForPrint[i].querySelectorAll('td');
-            var cellVals = [];
+            var cells = rowsForPrint[i].querySelectorAll('td'), cellVals = [];
             for (var c = 0; c < cells.length; c++) {
                 var inp = cells[c].querySelector('input, textarea');
-                cellVals.push(esc(inp ? inp.value : cells[c].innerText));
+                cellVals.push(esc(inp ? inp.value : (cells[c].textContent || cells[c].innerText || '')));
             }
             hwRowsPrintHtml += '<tr><td>' + cellVals.join('</td><td>') + '</td></tr>';
         }
 
-        // System Information and the software checklist are printed from the data, so edits are included.
         var sysPrintHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px;">';
         for (var sIdx = 0; sIdx < m.sys.length; sIdx++) {
             sysPrintHtml += '<div><b>' + esc(m.sys[sIdx].k) + ':</b> ' + (m.sys[sIdx].v ? esc(m.sys[sIdx].v) : '<i>Not available</i>') + '</div>';
@@ -516,24 +545,26 @@ module.exports.itprofile = function (parent) {
         var softwareChecklistHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:2px 12px;">';
         for (var wIdx = 0; wIdx < m.sw.length; wIdx++) {
             var item = m.sw[wIdx];
-            softwareChecklistHtml += '<div>' + (item.on ? '&#9745;' : '&#9744;') + ' ' + esc(item.name) + (item.on && item.v ? (' <span style="opacity:0.6;">(' + esc(item.v) + ')</span>') : '') + '</div>';
+            softwareChecklistHtml += '<div>' + (item.on ? '&#9745;' : '&#9744;') + ' ' + esc(item.name)
+                + (item.on && item.v ? (' <span style="opacity:0.6;">(' + esc(item.v) + ')</span>') : '') + '</div>';
         }
         softwareChecklistHtml += '</div>';
 
-        var allSoftwarePrintHtml = '<div style="font-size:12px; margin-top:6px;"><b>All detected installed programs (' + (d.installedSoftwareAll ? d.installedSoftwareAll.length : 0) + ')</b>';
-        if (d.installedSoftwareAll) {
-            for (var asPrintIdx = 0; asPrintIdx < d.installedSoftwareAll.length; asPrintIdx++) {
-                var printSw = d.installedSoftwareAll[asPrintIdx];
-                allSoftwarePrintHtml += '<div>' + esc(printSw.name) + (printSw.version ? (' <span style="opacity:0.6;">v' + esc(printSw.version) + '</span>') : '') + '</div>';
-            }
+        var allSoftwarePrintHtml = '<div style="font-size:12px; margin-top:6px;"><b>All detected installed programs (' + installed.length + ')</b>';
+        for (var asPrintIdx = 0; asPrintIdx < installed.length; asPrintIdx++) {
+            var printSw = installed[asPrintIdx] || {};
+            allSoftwarePrintHtml += '<div>' + esc(printSw.name)
+                + (printSw.version ? (' <span style="opacity:0.6;">v' + esc(printSw.version) + '</span>') : '') + '</div>';
         }
         allSoftwarePrintHtml += '</div>';
 
-        var signoffPrintHtml = '<table><tr><td><b>Profiled by:</b> ' + val('itprofSignProfiled') + '</td><td><b>Accepted by:</b> ' + val('itprofSignAccepted') + '</td><td><b>Evaluated by:</b> ' + val('itprofSignEvaluated') + '</td></tr></table>';
+        var signoffPrintHtml = '<table><tr><td><b>Profiled by:</b> ' + val('itprofSignProfiled')
+            + '</td><td><b>Accepted by:</b> ' + val('itprofSignAccepted')
+            + '</td><td><b>Evaluated by:</b> ' + val('itprofSignEvaluated') + '</td></tr></table>';
 
-        var printHtml = '<!DOCTYPE html><html><head><title>IT Inventory Profile - ' + esc(d.computerName) + '</title>'
-            + '<style>body{font-family:Arial,sans-serif;font-size:12px;margin:24px;} table{width:100%;border-collapse:collapse;margin-bottom:16px;} '
-            + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;} h1{font-size:18px;} h2{font-size:14px;margin-top:20px;}</style></head><body>'
+        var printHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>IT Inventory Profile - ' + esc(d.computerName) + '</title>'
+            + '<style>@page{margin:12mm;}body{font-family:Arial,sans-serif;font-size:12px;margin:0;}table{width:100%;border-collapse:collapse;margin-bottom:16px;}'
+            + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;vertical-align:top;}h1{font-size:18px;}h2{font-size:14px;margin-top:20px;}</style></head><body>'
             + '<h1>IT Inventory Profile (SIDC-SS-F-ICT-013)</h1>'
             + '<table><tr><td><b>Date of Profiling:</b> ' + val('itprofDate') + '</td><td><b>Control No.:</b> ' + val('itprofControlNo') + '</td></tr>'
             + '<tr><td><b>Name of User:</b> ' + val('itprofUserName') + '</td><td><b>Dept./Branch:</b> ' + val('itprofDept') + '</td></tr></table>'
@@ -545,31 +576,44 @@ module.exports.itprofile = function (parent) {
             + '<h2>Sign-off</h2>' + signoffPrintHtml
             + '</body></html>';
 
-        var w = null;
-        try { w = window.open('', '_blank'); } catch (e) { w = null; }
-        if (w) {
-            // a new window prints itself when it has loaded
-            w.document.open();
-            w.document.write(printHtml.replace('</body></html>', '<script>window.onload = function(){ window.print(); };<\/script></body></html>'));
-            w.document.close();
-            return;
+        // window.open() and print() remain in this click call stack. That is important because popup blockers
+        // and browser user-activation rules commonly reject deferred print calls.
+        var popup = null;
+        try { popup = window.open('', '_blank'); } catch (openErr) { popup = null; }
+        if (popup && popup.document) {
+            try {
+                popup.document.open();
+                popup.document.write(printHtml);
+                popup.document.close();
+                popup.focus();
+                popup.print();
+                say('Print dialog opened. Choose "Save as PDF" to export the form.', false, 6000);
+                return;
+            } catch (popupErr) {
+                try { popup.close(); } catch (closeErr) { }
+            }
         }
-        // The browser blocked the new window (pop-up blocker): print from a hidden frame in this page instead.
+
+        // When a separate window is blocked, use an off-screen (not display:none/visibility:hidden) frame.
+        // The previous hidden frame plus delayed print often lost user activation and silently did nothing.
         try {
             var fr = document.createElement('iframe');
-            fr.style.cssText = 'position:fixed; right:0; bottom:0; width:0; height:0; border:0; visibility:hidden;';
+            fr.setAttribute('title', 'IT Profile print form');
+            fr.style.cssText = 'position:fixed; left:-10000px; top:-10000px; width:1px; height:1px; border:0;';
             document.body.appendChild(fr);
-            var fd = fr.contentWindow.document;
-            fd.open(); fd.write(printHtml); fd.close();
-            setTimeout(function () {
-                try { fr.contentWindow.focus(); fr.contentWindow.print(); } catch (e) { note('Cannot print: ' + (e && e.message ? e.message : String(e))); }
-                setTimeout(function () { if (fr.parentNode) fr.parentNode.removeChild(fr); }, 60000);
-            }, 300);
-        } catch (e2) {
-            note('Cannot print: the browser blocked the print window. Allow pop-ups for this site and try again.');
+            var frameWindow = fr.contentWindow, frameDocument = frameWindow ? frameWindow.document : null;
+            if (!frameDocument) throw new Error('The browser did not create a print frame.');
+            frameDocument.open();
+            frameDocument.write(printHtml);
+            frameDocument.close();
+            frameWindow.focus();
+            frameWindow.print();
+            say('Print dialog opened. Choose "Save as PDF" to export the form.', false, 6000);
+            setTimeout(function () { try { if (fr.parentNode) fr.parentNode.removeChild(fr); } catch (removeErr) { } }, 60000);
+        } catch (frameErr) {
+            note('Cannot print: the browser blocked the print window or dialog. Allow pop-ups for this site and try again.');
         }
     };
-
 
     obj.loadInventoryError = function (serverObj, msg) {
         var ph = pluginHandler.itprofile;
@@ -646,8 +690,9 @@ module.exports.itprofile = function (parent) {
 
     obj.applyPermissions = function () {                      // hide what this user may not use (tab already built)
         var ph = pluginHandler.itprofile, can = ph.elCan('runScan');
-        var b = document.getElementById('itprofRefreshBtn'), here = document.getElementById('itprofRoot');
+        var b = document.getElementById('itprofRefreshBtn'), p = document.getElementById('itprofPrintBtn'), here = document.getElementById('itprofRoot');
         if (b) { b.disabled = !can || !!(here && here._scanning); b.style.display = can ? '' : 'none'; }   // off while a scan runs
+        if (p) { p.disabled = !can || !here || !here._itp; p.style.display = can ? '' : 'none'; }
         var st = document.getElementById('itprofStatus');
         if (st) {
             if (!can) { st.innerHTML = 'You can view this tab, but you do not have permission to run scans on this device.'; st.setAttribute('data-perm', '1'); }
@@ -1027,3 +1072,4 @@ module.exports.itprofile = function (parent) {
 
     return obj;
 };
+
