@@ -1,3 +1,23 @@
+## 1.1.8
+
+### Added
+
+- **The plugin version is shown next to the title of the tab** (small grey `v1.1.8`), so it is clear which copy of the script the browser page is really running.
+- **Clicking Print / Export Form is acknowledged at once** in the status line ("Preparing the printout ... If no print dialog or window appears, allow pop-ups for this site."). The message goes away after 8 seconds and the status line gets its earlier text back.
+
+If the tab shows no version, or an older one, the page is not running this file: check that the file was replaced in the folder MeshCentral actually loads the plugin from, restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
+## 1.1.7
+
+### Fixed
+
+- **Print / Export Form did nothing when the browser blocked the new window.** The print window is opened with a script, and a pop-up blocker (or a browser setting for this site) makes that fail; the button then did nothing and said nothing. The form is now printed from a hidden frame in the page when the window is blocked, so printing works with pop-ups blocked.
+- **A print that cannot happen now says why** in the status line for a few seconds, instead of doing nothing: the permission for the device is not confirmed yet, nothing has been scanned yet, or the error that stopped it.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5).
+
 ## 1.1.6
 
 ### Fixed

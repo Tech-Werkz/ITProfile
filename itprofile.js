@@ -77,7 +77,7 @@ module.exports.itprofile = function (parent) {
         var html = ''
             + '<div style="padding:6px 10px;" id="itprofRoot">'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
-            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile</span>'
+            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.1.8</span></span>'
             + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
             + '    <button id="itprofPrintBtn" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
             + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
@@ -382,7 +382,13 @@ module.exports.itprofile = function (parent) {
         var pBtn = rootEl.querySelector('#itprofPrintBtn');
         if (pBtn) {
             pBtn.disabled = false;
-            pBtn.onclick = function () { pluginHandler.itprofile.buildPrintable(); };
+            pBtn.onclick = function () {
+                var ph3 = pluginHandler.itprofile;
+                try { ph3.buildPrintable(); } catch (err) {
+                    var st3 = document.getElementById('itprofStatus');
+                    if (st3) { st3.style.color = '#d9534f'; st3.textContent = 'Cannot print: ' + (err && err.message ? err.message : String(err)); }
+                }
+            };
         }
 
         if (summaryEl) {
@@ -465,9 +471,19 @@ module.exports.itprofile = function (parent) {
 
     obj.buildPrintable = function () {
         var ph = pluginHandler.itprofile, esc = ph.esc;
-        if (!ph.elCan('deviceTab') || !ph.elCan('runScan')) return;
+        // The click is acknowledged in the status line at once, and a print that cannot happen says why; it never does
+        // nothing at all. Each message goes away by itself and the status line gets its earlier text back.
+        var stEl = document.getElementById('itprofStatus'), origText = stEl ? stEl.textContent : '', origColor = stEl ? stEl.style.color : '';
+        function say(text, red, ms) {
+            if (!stEl) return;
+            stEl.style.color = red ? '#d9534f' : ''; stEl.textContent = text;
+            setTimeout(function () { if (stEl.textContent === text) { stEl.textContent = origText; stEl.style.color = origColor; } }, ms);
+        }
+        function note(text) { say(text, true, 10000); }
+        say('Preparing the printout... If no print dialog or window appears, allow pop-ups for this site.', false, 8000);
+        if (!ph.elCan('deviceTab') || !ph.elCan('runScan')) { note('Cannot print: the server has not confirmed your permission for this device yet. Wait a few seconds and try again.'); return; }
         var root = document.getElementById('itprofRoot'), m = root ? root._itp : null;
-        if (!m) return;
+        if (!m) { note('Nothing to print yet. Run a scan first.'); return; }
         // whatever is still being edited becomes part of the printout
         ph.commitEdit(root, 'sys', true);
         ph.commitEdit(root, 'sw', true);
@@ -489,9 +505,6 @@ module.exports.itprofile = function (parent) {
             }
             hwRowsPrintHtml += '<tr><td>' + cellVals.join('</td><td>') + '</td></tr>';
         }
-
-        var w = window.open('', '_blank');
-        if (!w) return;
 
         // System Information and the software checklist are printed from the data, so edits are included.
         var sysPrintHtml = '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px;">';
@@ -530,12 +543,31 @@ module.exports.itprofile = function (parent) {
             + '<h2>System Information</h2>' + sysPrintHtml
             + '<h2>Software Applications Installed</h2>' + softwareChecklistHtml + allSoftwarePrintHtml
             + '<h2>Sign-off</h2>' + signoffPrintHtml
-            + '<script>window.onload = function(){ window.print(); };<\/script>'
             + '</body></html>';
 
-        w.document.open();
-        w.document.write(printHtml);
-        w.document.close();
+        var w = null;
+        try { w = window.open('', '_blank'); } catch (e) { w = null; }
+        if (w) {
+            // a new window prints itself when it has loaded
+            w.document.open();
+            w.document.write(printHtml.replace('</body></html>', '<script>window.onload = function(){ window.print(); };<\/script></body></html>'));
+            w.document.close();
+            return;
+        }
+        // The browser blocked the new window (pop-up blocker): print from a hidden frame in this page instead.
+        try {
+            var fr = document.createElement('iframe');
+            fr.style.cssText = 'position:fixed; right:0; bottom:0; width:0; height:0; border:0; visibility:hidden;';
+            document.body.appendChild(fr);
+            var fd = fr.contentWindow.document;
+            fd.open(); fd.write(printHtml); fd.close();
+            setTimeout(function () {
+                try { fr.contentWindow.focus(); fr.contentWindow.print(); } catch (e) { note('Cannot print: ' + (e && e.message ? e.message : String(e))); }
+                setTimeout(function () { if (fr.parentNode) fr.parentNode.removeChild(fr); }, 60000);
+            }, 300);
+        } catch (e2) {
+            note('Cannot print: the browser blocked the print window. Allow pop-ups for this site and try again.');
+        }
     };
 
 
