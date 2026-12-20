@@ -36,13 +36,17 @@ ITProfile/
     └── itprofile.js
 ```
 
+`itprofile-debug.ps1`, `tools/` and `tests/` are not needed on the server; they are for diagnosis and development (see below).
+
 > When updating the plugin, replace **both** `itprofile.js` files, restart MeshCentral, hard-refresh the browser (Ctrl+F5), and run a new scan. The root file renders the tab and enforces the permissions on the server; `modules_meshcore/itprofile.js` collects endpoint data. A mixed old/new pair does not work.
 
 ## Using the IT Profile tab
 
 - **Scan Device** collects the inventory. The result stays on screen until you scan again or refresh the browser page: it survives MeshCentral's own device refreshes, the browser tab being in the background, and switching to another device and back (the ten most recent devices are kept; a scan that finishes while another device is open is waiting in its own device's tab). It is dropped if your permission is taken away. While a scan runs the **Scan Device** button stays off and the status line counts the seconds; a rescan keeps the earlier result on screen until the new one arrives, and a failed scan leaves it in place and reports the error in the status line.
-- **Edit.** The pencil next to **System Information** and **Software Applications Installed** makes those values editable. Use the check button (or Enter) to save and the cross (or Escape) to cancel. Edited values are underlined; hover to see the scanned value. Hardware specifications are edited by clicking them. The long "All detected installed programs" list is read-only.
-- **Print / Export Form** prints what is on screen, including your edits, the record details and the sign-off names.
+- **Edit.** The pencil next to **System Information** and **Software Applications Installed** makes those values editable. Use the check button (or Enter) to save and the cross (or Escape) to cancel. A value you changed by hand shows **(modified)** beside it (also on the printed form), and hovering over a specification or system value shows the scanned one; putting the scanned value back removes the mark. Hardware specifications are edited by clicking them. The long "All detected installed programs" list is read-only.
+- **Print / Export Form** prints what is on screen, including your edits, the record details, the sign-off names and the Collection notes.
+- **Collection notes** appear above the form when part of the scan could not be collected in full (a section reported `partial`, `failed` or `timeout`). Values from such a section say **Not collected** instead of looking like an empty result; a blank or unticked value there means unknown, not absent.
+- **Scan timing** (collapsed, below the form, never printed) lists how many seconds each part of the scan took on the device.
 - Nothing you type or edit is sent to the server or stored; it lives in the browser page until it is refreshed.
 
 ## Permissions (default: denied)
@@ -64,7 +68,9 @@ A user without the tab permission does not see the IT Profile tab at all: it is 
 
 - **Enforced on the server, for every request:** the user is re-read from MeshCentral, the device and its device group come from MeshCentral's own records (anything the browser sends about them is ignored), and the user needs rights on the device plus the plugin permission (`deviceTab` and `runScan` for a scan).
 - **Results:** each scan gets a one-time random request id. The answer is accepted once, only from the device that was asked, only within 3 minutes, and is delivered only to the session that asked, and only if the user still has the permissions when it arrives. Browsers cannot send agent messages, and agents cannot start scans. Only one scan runs per device at a time.
-- **Enforced on the agent:** the agent runs a scan only for the request the plugin's server side builds. A plugin command that MeshCentral routes straight to the agent (`routeToNode`) and the device console command `plugin itprofile` are both refused.
+- **Results are rebuilt on the server:** nothing an agent sends reaches the browser as it arrived. The server keeps only known fields, forces their types, limits their sizes, removes control characters and drops everything else, and the tab escapes every value again when it draws it. A compromised device can therefore return wrong inventory data for itself, but cannot put markup or script into an administrator's page.
+- **Limits:** one browser session may send 60 plugin requests per 10 seconds and one scan request per device every 2 seconds; one user may have 10 scans in flight; one scan runs per device at a time.
+- **Enforced on the agent:** the agent runs a scan only for the request the plugin's server side builds. A plugin command that MeshCentral routes straight to the agent (`routeToNode`) and the device console command `plugin itprofile` are both refused. The PowerShell script is a fixed string: no value from a request is ever placed in it.
 - **Enforced in the tab only:** showing the tab, hiding the scan button, and the print/export window. These run in the user's browser, so they stop normal use but are not a security boundary.
 - **Not covered by this plugin:** anything MeshCentral itself allows without going through the plugin, for example a user with MeshCentral console or run-command rights running commands on the device directly. Remove those rights in MeshCentral if that is not wanted. Someone who can open a plugin data tunnel to an agent can still make it start a scan (at most one every 5 seconds), but the result is never delivered to anyone.
 - **Failure mode:** if the permission check fails for any reason, access is denied. If this MeshCentral version has no working plugin permission API, only full site administrators can use the plugin.
@@ -79,7 +85,7 @@ After updating, restart MeshCentral and hard-refresh the browser (Ctrl+F5). A ca
 - System unit/laptop manufacturer, model, BIOS, and serial number
 - Processor and motherboard
 - Individual RAM modules, including capacity, speed, manufacturer, available serial number, and **Built-in** or **Removable** status
-- Individual storage devices, including model, capacity, media type, health, and serial number
+- Individual storage devices, including model, capacity, media type, health, and the **storage serial number and adapter serial number** (shown as `Storage Serial Number | Adapter Serial Number`, see below)
 - Video adapters, optical drives, keyboards, mice, monitors, printers, USB/external drives, webcams, and audio devices
 - Manual asset rows for UPS, AVR/AVS, document scanner, barcode scanner, and cash drawer
 
@@ -92,6 +98,20 @@ Each detected physical device is shown on its own row so property number, acquis
 - Available network interfaces shown as `WiFi`, `LAN`, or `WiFi / LAN`
 - USB storage policy and installed software checklist
 
+## Storage serial numbers
+
+Each storage row shows two identifiers, read from separate properties on the device and never swapped or copied into each other:
+
+`Storage Serial Number | Adapter Serial Number`
+
+- With only one of them available, only that value is shown; with neither, `N/A`; with two identical values, the value once.
+- The adapter serial number comes from the same disk object (`Get-PhysicalDisk`). If that property is missing, the matching `Get-Disk` object is used, but only when its disk number, serial number and name all agree. If no reliable match exists the adapter serial is left out rather than taken from an unrelated controller.
+- Serial numbers are trimmed; control characters, trailing dots and `|` are removed; placeholder values (zeros, `N/A`, `Unknown`, `None`, `To be filled by O.E.M.`) are treated as unavailable.
+- **NVMe:** Windows reports the namespace id (`0025_3885_91B2_4C1A`) as the storage serial number and the NVMe controller serial, which is the number printed on the drive's label, as the adapter serial number. On NVMe drives the label number therefore appears after the `|`.
+- If `Get-PhysicalDisk` is unavailable, the storage rows come from `Win32_DiskDrive` (no media type, health or adapter serial) and the Collection notes say so.
+- Hardware RAID controllers present the logical volume, not the member disks, so that is what is listed.
+- External / Flash Drive rows use the same format.
+
 ## RAM and storage details
 
 RAM status is determined from SMBIOS/WMI form-factor and locator information:
@@ -101,7 +121,7 @@ RAM status is determined from SMBIOS/WMI form-factor and locator information:
 
 RAM serial numbers are displayed only when firmware returns a usable value. Placeholder values such as `00000000`, `N/A`, `Unknown`, and `Default String` are omitted.
 
-NVMe serial numbers are read directly from the Windows Storage API to avoid mismatching an NVMe device with a different controller index. As with all hardware inventory tools, the values ultimately depend on what the device firmware and driver expose to Windows.
+Serial numbers are read from the Windows Storage API (see *Storage serial numbers*). As with all hardware inventory tools, the values ultimately depend on what the device firmware and driver expose to Windows.
 
 ## Troubleshooting
 
@@ -109,13 +129,21 @@ If a scan fails or returns incomplete information:
 
 1. Confirm the device is online and running a current MeshCentral agent.
 2. Restart MeshCentral after any plugin update.
-3. Run `itprofile-debug.ps1` locally on the affected Windows endpoint as an administrator. It is a readable diagnostic version of the endpoint collection script and shows PowerShell errors directly.
+3. Run `itprofile-debug.ps1` locally on the affected Windows endpoint in an elevated Windows PowerShell prompt (`.\itprofile-debug.ps1`). It is the same endpoint script the plugin sends, in readable form. It prints how long each section took, any notes, then the JSON. The JSON contains the Windows product key: do not share it.
 4. Check that CIM/WMI queries such as `Get-CimInstance Win32_PhysicalMemory` and `Get-PhysicalDisk` work on the endpoint.
 
-If a scan never returns, the tab says so after 3 minutes and the device is free again; one scan per device runs at a time, and a second request meanwhile gets "A scan is already running on this device". The MeshCentral server console then shows `IT Profile: scan on <device> got no answer within 180 s and was released`, or `released a scan on <device>: the device reconnected` when the agent connection dropped during the scan. The scan runs in PowerShell on the agent's single thread (the agent does nothing else until it ends), so a query that hangs on the endpoint holds the agent up; running `itprofile-debug.ps1` locally and timing it shows how long the scan really takes on that device.
+If a scan never returns, the tab says so after 3 minutes and the device is free again; one scan per device runs at a time, and a second request meanwhile gets "A scan is already running on this device". The MeshCentral server console then shows `IT Profile: scan on <device> got no answer within 180 s and was released`, or `released a scan on <device>: the device reconnected` when the agent connection dropped during the scan. The scan runs in a separate PowerShell process and the agent keeps working while it runs. The script stops each section after its time limit (15 to 60 seconds) and the whole scan after 150 seconds; if PowerShell itself hangs, the agent ends it after 165 seconds and the tab reports it. A slow device shows up in the **Scan timing** line under the form, or by running `itprofile-debug.ps1` locally.
 
 If someone is refused unexpectedly, look for the `IT Profile: refused ...` lines in the MeshCentral server console (each reason is logged once a minute per user and device), and send them along when asking for help. Scan starts are logged too (`IT Profile: scan started by ...`).
 
 ## License
 
 This project is licensed under the [Apache License 2.0](LICENSE).
+
+## Development
+
+- `tools/collect.ps1` is the source of the endpoint script. `node tools/build-agent.js` flattens it into `modules_meshcore/itprofile.js` (it is sent to `powershell -Command -` as one line) and regenerates `itprofile-debug.ps1`. Edit `collect.ps1`, never the generated block. Rules for editing are at the top of that file.
+- `tests/` holds the test suite (`cd tests && npm install && npm test`). The PowerShell tests need PowerShell 7 (`PWSH=/path/to/pwsh`) and run the real endpoint script against mocked Windows cmdlets; the agent tests need a MeshAgent built from [Ylianst/MeshAgent](https://github.com/Ylianst/MeshAgent) (`MESHAGENT=/path/to/meshagent`) and are skipped without one. None of them can replace a scan on real Windows hardware, so the first step of any rollout is to run `itprofile-debug.ps1` on a test device and compare it with what the tab shows.
+- `tests/plugins.browser.test.js` registers a second plugin after IT Profile in a real Chrome engine (MeshCentral's tab registration rewrites the HTML of the tab area, which used to disable editing); it needs the same optional packages.
+- `tests/layout.browser.test.js` checks the page layout in a real Chrome engine; it needs `puppeteer-core` and `@sparticuz/chromium` (listed as optional dependencies) and is skipped without them.
+- `tools/benchmark.ps1` times the scan on a Windows endpoint, for comparing releases (see the header of that file).

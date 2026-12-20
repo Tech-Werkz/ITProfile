@@ -1,3 +1,71 @@
+## 1.3.3
+
+### Fixed
+
+- **Specifications, System Information and Software Applications Installed could not be edited, and the edit buttons did nothing, whenever another MeshCentral plugin registers its tab after IT Profile.** MeshCentral builds the Plugins tabs by rewriting the HTML of the whole tab area each time a plugin registers a tab. A plugin that registers after IT Profile therefore replaced the result on screen by a copy that looked identical but had lost its click handlers, its data and the values typed into it, so every click did nothing. Reproduced in Chrome with a second plugin: v1.3.0 cannot be edited, 1.3.3 can. It does not depend on the scan, and it also affects v1.3.0, so what you see depends on the order in which your plugins register, which can change when a plugin is updated or reinstalled. Two changes: after every device refresh, once all plugins have registered their tabs, IT Profile puts its own page back exactly as it was (handlers, data and typed values included); and clicks and keys inside the result are now handled by page-wide listeners that look everything up on each click, so even a rebuilt copy stays editable.
+- A specification edit could save twice (the editor losing focus while being replaced), which showed as a script error in the browser console. It now saves once.
+- Storage serial boxes start at one line and grow only as far as their content needs (1.3.2 gave short serials extra empty lines on wide windows).
+
+### Added
+
+- **`(modified)` beside anything edited by hand**: a hardware specification, a System Information value, or a program in Software Applications Installed (ticked or unticked, or its version changed from what the scan reported). The mark goes away when the value is put back to the scanned one, and it is printed with the form. Specifications and system values show the scanned value when you hover over them.
+- Tests: unit tests for the marks and for recovering from a rebuilt page, and a real-Chrome test (`tests/plugins.browser.test.js`) that registers a second plugin after IT Profile using MeshCentral's own tab-registration logic. It fails on v1.3.0 and passes on 1.3.3.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5). The tab shows `v1.3.3`.
+
+## 1.3.2
+
+Fixes two regressions that 1.3.1 introduced, found after release.
+
+### Fixed
+
+- **The result table could grow wider than the window, pushing columns out of reach.** 1.3.1 gave the storage serial box a minimum width of 240 px. In a narrow window that squeezed the Specification column into a thin strip and made the table wider than the result area, which hides what does not fit, so the Acquisition Date and Cost columns could not be reached (654 px of table in a 640 px box at a 700 px window, against 619 px in 1.3.0). The serial now sits in a wrapping box that sizes itself to what it holds: both values stay readable and the table keeps the width it had in 1.3.0. Checked in Chrome at 1100, 700, 520 and 440 px.
+- **The software list could be empty, leaving nothing to tick.** When the software scan failed, timed out or found nothing, 1.3.1 listed no programs at all. The 24 programs of the form are now always listed (as in 1.3.0), none ticked, with a note that unticked does not mean not installed, so they can be ticked by hand.
+- **Edit buttons no longer do nothing without saying so.** A pencil that cannot act now says why in the status line: the permission for the device is not confirmed yet, or there is no scan result in the tab. If MeshCentral rebuilt the tab, the pencil uses the kept copy of the result. A click anywhere inside a hardware specification now starts editing it (before, only a click exactly on its text did).
+- Pressing Enter inside a storage serial box no longer puts a line break into the value.
+
+### Added
+
+- Tests for each of these, including an optional real-Chrome layout test (`tests/layout.browser.test.js`, needs `puppeteer-core` and `@sparticuz/chromium`), because a simulated page cannot see layout problems. The test fails on 1.3.1 and passes on 1.3.2.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5). The tab shows `v1.3.2`.
+
+## 1.3.1
+
+### Security
+
+- **An endpoint could inject HTML and script into the administrator's browser page (High).** The scan result was passed from the device to the browser as it arrived, and one value (the length of the installed-programs list) was written into the page without escaping. A compromised or tampered endpoint could make the page of whoever scanned it run script in their MeshCentral session. Fixed at both ends: the **server now rebuilds every result field by field** (known fields only, fixed types, bounded sizes, control characters removed, unknown fields dropped) and the tab no longer trusts the shape of what it gets.
+- **The agent error message no longer contains the raw script output.** When the scan failed to parse, v1.3.0 sent the first part of whatever PowerShell printed (which can include the Windows product key) to the browser. It now says what went wrong and, at most, the first 300 characters of PowerShell's error stream.
+- **Flood limits.** One browser session is limited to 60 plugin requests per 10 seconds, to one scan request per device every 2 seconds, and one user to 10 scans in flight at once. v1.3.0 limited only repeated access checks for the same device.
+- The print window now carries a Content-Security-Policy that allows no script.
+- Unchanged and re-tested: default-deny permissions, `deviceTab` + `runScan`, rights checked on the server on every request, one-time request ids, device-bound answers, replay protection, agents cannot start scans, browsers cannot send agent messages, one scan per device, 3-minute server time-out, 2 MB result limit, log hygiene.
+
+### Added
+
+- **Storage rows show `Storage Serial Number | Adapter Serial Number`.** The two values are read from separate properties on the device and are never swapped or copied into each other. The adapter serial is taken from the same disk object; only if that property is missing is the matching `Get-Disk` object used, and only when its disk number, serial number and name all agree (otherwise the adapter serial is left out). With one value available only that value is shown, with none `N/A`. Identical values are shown once. Trailing dots, control characters and `|` are removed from serials. The same applies to External / Flash Drive rows. **On NVMe drives Windows reports the namespace id (`0025_3885_...`) as the storage serial number and the number printed on the drive label as the adapter serial number**, so on those drives the label number appears after the `|`.
+- **Per-section scan status.** Every part of the scan (system, memory, storage, devices, printers, monitors, keyboard/mouse/webcam, network, accounts, software, restore points, product key) reports `ok`, `partial`, `failed` or `timeout`. The tab shows a **Collection notes** box (printed with the form) for anything that is not `ok`, and values that could not be read say **Not collected** instead of looking like an empty result.
+- **Scan timing.** A collapsed "Scan timing" line under the result lists the seconds each section took on the device (not printed). `itprofile-debug.ps1` (new, generated from `tools/collect.ps1`) prints the same table when run on an endpoint.
+- Test suite in `tests/` and a benchmark helper in `tools/benchmark.ps1` (see the README, Development).
+
+### Changed
+
+- **Scans no longer freeze the agent.** v1.3.0 waited for PowerShell with `waitExit()`, during which MeshAgent stopped serving its server connection, and a PowerShell that hung held the agent forever. The scan now runs asynchronously, a watchdog kills PowerShell after 165 seconds, and the script stops itself after 150 seconds. A request that arrives while a scan is running is answered by that scan.
+- **Collection runs in independent sections** that run side by side (three at a time, two on dual-core machines; sections that load Windows modules one at a time), each with its own time limit (15 to 60 seconds). One section failing or timing out no longer stops the rest.
+- **Fewer queries.** The Windows device list (`Win32_PnPEntity`) is read once per scan; v1.3.0 read it once for every keyboard and mouse entry and once more for webcams. `Win32_DiskDrive` is read only when `Get-PhysicalDisk` is unavailable. The software checklist is matched in a single pass.
+- The script writes plain ASCII JSON (non-ASCII characters are `\u`-escaped), so names with accents or symbols no longer depend on the console code page.
+
+### Fixed
+
+- **Windows product key was wrong on Windows 8 and later.** The decoder skipped the highest byte and the "N" marker. Decoded keys now match (verified by round-tripping 300 generated keys: v1.3.0 0 of 300, now 300 of 300). The key is read from the registry directly; v1.3.0 pinged the computer's own name and made a remote-style WMI call to itself first, which also failed on machines that block ping.
+- **Installed software with no version number showed as not installed** (for example a program that records no `DisplayVersion`). It is now ticked.
+- **Per-user programs were never found** (Viber, Zoom, AnyDesk and similar) because the agent runs as SYSTEM and `HKCU` is SYSTEM's own hive. Loaded user hives are now searched.
+- **An unreadable Administrators group emptied the user list.** The members are now read by the well-known group id (also works on non-English Windows) and a failure there no longer hides the local users.
+- **Failed reads no longer look like real values.** USB Storage no longer says "Enabled" when the registry could not be read, Connection no longer says "Not detected" when the adapter query failed, Built Category no longer says "Server" when the operating system could not be read, and an empty software list no longer unticks everything silently.
+- Login Name no longer shows the computer account (`PC-001$`) when nobody is logged on.
+- The processor row no longer shows `undefined`/`null` when the processor could not be read.
+
+Update **both** `itprofile.js` files together (the server and the agent side changed), restart MeshCentral, and hard-refresh the browser (Ctrl+F5). Agents receive the new agent-side file from the server after the restart.
+
 ## 1.2.0
 
 ### Fixed

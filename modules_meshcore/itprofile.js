@@ -8,6 +8,15 @@
 var mesh;
 var obj = this;
 
+// Time limits, innermost first: the script stops itself at 150 s (tools/collect.ps1), this agent kills PowerShell at
+// 165 s, the server gives up at 180 s and the browser tab at 190 s, so each outer layer only acts if the inner one failed.
+var WATCHDOG_MS = 165000;
+var END_MARK = '#ITPROFILE-END#';
+var MAX_OUTPUT_CHARS = 3 * 1024 * 1024;
+
+var lastScanStart = 0;
+var scan = null;    // the scan that is running now: { reqid, job }. Kept at module level so the child process is not garbage collected.
+
 /**
  * Entry point called by the MeshCore engine for every plugin message.
  *
@@ -26,7 +35,14 @@ function consoleaction(args, rights, sessionid, parent) {
 
     mesh = parent;
 
-    // Scans are heavy (PowerShell + WMI) and block this thread, so do not chain them back to back.
+    // A scan is already running (for example the server released the older request because the device reconnected).
+    // Do not start a second PowerShell: the running scan answers the newest request, which is the only one the server accepts.
+    if (scan != null) {
+        scan.reqid = args.reqid;
+        return;
+    }
+
+    // Scans are heavy (PowerShell + WMI), so do not chain them back to back.
     var now = new Date().getTime();
 
     if (lastScanStart != 0 && (now - lastScanStart) < 5000) {
@@ -37,8 +53,6 @@ function consoleaction(args, rights, sessionid, parent) {
     lastScanStart = now;
     doGetInventory(args.reqid);
 }
-
-var lastScanStart = 0;
 
 /**
  * True only for the request the plugin's server side builds after it has checked the user.
@@ -54,89 +68,76 @@ function isServerRequest(args) {
 }
 
 /**
- * Executes a PowerShell command synchronously using waitExit()
+ * Runs the inventory script in PowerShell without blocking the agent.
+ *
+ * v1.3.0 used child.waitExit(), which keeps only timers and child processes alive: for the whole scan the agent
+ * stopped serving its server connection, and nothing could end a PowerShell that hung. Here the agent stays
+ * responsive, the output is complete as soon as the script's end marker arrives, and a watchdog kills PowerShell
+ * if it has not finished in WATCHDOG_MS. The script is a fixed string: nothing from the server or the browser is
+ * ever placed in it.
+ *
+ * callback(failure, stdout, stderr): failure is null on success, otherwise a short text such as 'timeout'.
  */
 function runPowerShell(command, callback) {
-    var Xerr = null;
-    var Xstdout = '';
-    var Xstderr = '';
+    var job = { child: null, chunks: [], size: 0, err: '', done: false, timer: null, grace: null };
+
+    // MeshCore throws "Invalid Parameter" when a timer is cleared from inside its own callback, so timers are
+    // always released through this guarded helper, and a timer that is firing is forgotten before finish() runs.
+    function release(name) {
+        var t = job[name];
+        job[name] = null;
+        if (t) { try { clearTimeout(t); } catch (clearErr) { } }
+    }
+
+    function finish(failure) {
+        if (job.done) { return; }
+        job.done = true;
+        release('timer');
+        release('grace');
+        if (failure != null) { try { job.child.kill(); } catch (killErr) { } }
+        try { callback(failure, job.chunks.join(''), job.err); } catch (cbErr) { }
+    }
 
     try {
-        var child = require('child_process').execFile(
-            process.env['windir'] +
-            '\\system32\\WindowsPowerShell\\v1.0\\powershell.exe',
-            [
-                '-NoLogo',
-                '-NoProfile',
-                '-NonInteractive',
-                '-ExecutionPolicy',
-                'Bypass',
-                '-Command',
-                '-'
-            ]
+        job.child = require('child_process').execFile(
+            process.env['windir'] + '\\system32\\WindowsPowerShell\\v1.0\\powershell.exe',
+            ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', '-']
         );
 
-        if (child && child.stdout) {
-            child.stdout.str = '';
+        job.child.stdout.on('data', function (chunk) {
+            if (job.done) { return; }
+            var text = chunk.toString();
+            job.chunks.push(text);
+            job.size += text.length;
+            if (job.size > MAX_OUTPUT_CHARS) { finish('output too large'); return; }
+            // The marker is written last; look for it only in the newest text (it may straddle two chunks).
+            var tail = (job.chunks.length > 1) ? (job.chunks[job.chunks.length - 2].slice(-END_MARK.length) + text) : text;
+            if (tail.indexOf(END_MARK) >= 0) { finish(null); }
+        });
 
-            child.stdout.on('data', function (chunk) {
-                this.str += chunk.toString();
-            });
-        }
+        job.child.stderr.on('data', function (chunk) {
+            if (job.err.length < 2000) { job.err += chunk.toString(); }
+        });
 
-        if (child && child.stderr) {
-            child.stderr.str = '';
+        job.child.on('exit', function (code) {
+            // The exit event can arrive before the last output: give the pipe a moment, then decide.
+            if (job.done || job.grace) { return; }
+            job.grace = setTimeout(function () {
+                job.grace = null;
+                finish(job.chunks.join('').indexOf(END_MARK) >= 0 ? null : ('PowerShell exited with code ' + code + ' before the scan finished.'));
+            }, 1500);
+        });
 
-            child.stderr.on('data', function (chunk) {
-                this.str += chunk.toString();
-            });
-        }
+        job.timer = setTimeout(function () { job.timer = null; finish('timeout'); }, WATCHDOG_MS);
 
-        /*
-         * Send the complete PowerShell script through stdin.
-         *
-         * Using "-" with -Command tells PowerShell to read
-         * the command/script from standard input.
-         */
-        if (child && child.stdin) {
-            child.stdin.write(command);
-            child.stdin.write('\r\nexit\r\n');
-        }
-
-        /*
-         * MeshCore uses waitExit() for synchronous child execution.
-         */
-        child.waitExit();
-
-        if (
-            child &&
-            child.stdout &&
-            typeof child.stdout.str === 'string'
-        ) {
-            Xstdout = child.stdout.str.trim();
-        }
-
-        if (
-            child &&
-            child.stderr &&
-            typeof child.stderr.str === 'string'
-        ) {
-            Xstderr = child.stderr.str.trim();
-        }
-
-        if (
-            child &&
-            typeof child.exitCode === 'number' &&
-            child.exitCode !== 0
-        ) {
-            Xerr = child.exitCode;
-        }
-
-        callback(Xerr, Xstdout, Xstderr);
-
+        // "-Command -" makes PowerShell read the script from standard input.
+        job.child.stdin.write(command);
+        job.child.stdin.write('\r\nexit\r\n');
     } catch (e) {
-        callback(e, null, null);
+        finish('Could not start PowerShell: ' + ((e && e.message) ? e.message : e));
     }
+
+    return job;
 }
 
 /**
@@ -155,894 +156,484 @@ function sendResult(action, success, data, message, reqid) {
     });
 }
 
+// The endpoint script. It is generated from tools/collect.ps1 and sent to PowerShell as one line.
+// BEGIN GENERATED (tools/build-agent.js from tools/collect.ps1). Do not edit by hand.
+var SCRIPT_LINES = [
+    "$ProgressPreference = 'SilentlyContinue';",
+    "$WarningPreference = 'SilentlyContinue';",
+    "$ErrorActionPreference = 'SilentlyContinue';",
+    "$itpStart = [Diagnostics.Stopwatch]::StartNew();",
+    "$itpMaxParallel = 3;",
+    "if ([Environment]::ProcessorCount -le 2) { $itpMaxParallel = 2 };",
+    "$itpDeadlineMs = 150000;",
+    "$itpInit = {",
+    "$ProgressPreference = 'SilentlyContinue';",
+    "$WarningPreference = 'SilentlyContinue';",
+    "$ErrorActionPreference = 'SilentlyContinue';",
+    "$warn = New-Object System.Collections.ArrayList;",
+    "function Add-Gap([string]$text, $record) {",
+    "$native = '';",
+    "if ($record -and $record.Exception) { $native = [string]$record.Exception.NativeErrorCode };",
+    "if ($native -eq 'NotSupported') { $text = $text + ' (not supported on this device)' };",
+    "[void]$warn.Add($text)",
+    "};",
+    "function Get-Cim([string]$class, [string]$namespace = 'root\\cimv2') {",
+    "$err = $null;",
+    "$result = Get-CimInstance -Namespace $namespace -ClassName $class -OperationTimeoutSec 30 -ErrorAction SilentlyContinue -ErrorVariable err;",
+    "if ($err) { Add-Gap ($class + ' could not be read') $err[0] };",
+    "$result",
+    "};",
+    "function Get-CleanSerial($value) {",
+    "$s = ([string]$value) -replace '[\\x00-\\x1F\\x7F|]', '';",
+    "$s = ($s -replace '\\s+', ' ').Trim().TrimEnd('.').Trim();",
+    "if (-not $s) { return $null };",
+    "if ($s -match '^(?i:[0\\s_.\\-]+|N/?A|UNKNOWN|NONE|DEFAULT STRING|TO BE FILLED BY O\\.E\\.M\\.?)$') { return $null };",
+    "return $s",
+    "};",
+    "};",
+    "$itpSystem = {",
+    "$cs = Get-Cim Win32_ComputerSystem;",
+    "$bios = Get-Cim Win32_BIOS;",
+    "$enclosure = Get-Cim Win32_SystemEnclosure;",
+    "$baseboard = Get-Cim Win32_BaseBoard;",
+    "$os = Get-Cim Win32_OperatingSystem;",
+    "$cpu = Get-Cim Win32_Processor | Select-Object -First 1;",
+    "$laptopChassis = @(8,9,10,11,12,14,18,21,30,31,32);",
+    "$isLaptop = $false;",
+    "foreach ($ct in $enclosure.ChassisTypes) { if ($laptopChassis -contains $ct) { $isLaptop = $true } };",
+    "$builtType = $null;",
+    "if ($enclosure) { if ($isLaptop) { $builtType = 'Laptop' } else { $builtType = 'System Unit' } };",
+    "$builtCategory = $null;",
+    "if ($os) { if ($os.ProductType -eq 1) { $builtCategory = 'Terminal' } else { $builtCategory = 'Server' } };",
+    "$procArch = '86-based';",
+    "if ([Environment]::Is64BitOperatingSystem) { $procArch = '64-based' };",
+    "$loginName = $null;",
+    "if ($cs) { $loginName = $cs.UserName };",
+    "if (-not $loginName -and $env:USERNAME -and $env:USERNAME -notlike '*$') { $loginName = $env:USERNAME };",
+    "$imageDate = $null;",
+    "if ($os -and $os.InstallDate) { $imageDate = $os.InstallDate.ToString('yyyy-MM-dd') };",
+    "$memTotal = $null;",
+    "if ($os -and $os.TotalVisibleMemorySize) { $memTotal = [math]::Round(($os.TotalVisibleMemorySize / 1MB), 2) };",
+    "@{ warn = $warn; data = @{",
+    "builtType = $builtType;",
+    "manufacturer = $cs.Manufacturer;",
+    "model = $cs.Model;",
+    "serialNumber = $bios.SerialNumber;",
+    "biosVersion = $bios.SMBIOSBIOSVersion;",
+    "motherboard = @{ manufacturer = $baseboard.Manufacturer; product = $baseboard.Product; serialNumber = $baseboard.SerialNumber };",
+    "cpu = @{ name = $cpu.Name; manufacturer = $cpu.Manufacturer; cores = $cpu.NumberOfCores; logicalProcessors = $cpu.NumberOfLogicalProcessors };",
+    "memoryTotalGB = $memTotal;",
+    "builtCategory = $builtCategory;",
+    "processorType = $procArch;",
+    "operatingSystem = $os.Caption;",
+    "osVersion = $os.Version;",
+    "systemType = $os.OSArchitecture;",
+    "computerName = $cs.Name;",
+    "loginName = $loginName;",
+    "windowsImageDate = $imageDate",
+    "} }",
+    "};",
+    "$itpMemory = {",
+    "$modules = @(Get-Cim Win32_PhysicalMemory | ForEach-Object {",
+    "[PSCustomObject]@{",
+    "capacityGB = [math]::Round($_.Capacity / 1GB, 2);",
+    "speedMHz = $_.Speed;",
+    "manufacturer = ([string]$_.Manufacturer).Trim();",
+    "partNumber = ([string]$_.PartNumber).Trim();",
+    "serialNumber = Get-CleanSerial $_.SerialNumber;",
+    "bankLabel = $_.BankLabel;",
+    "deviceLocator = $_.DeviceLocator;",
+    "tag = $_.Tag;",
+    "formFactor = $_.FormFactor",
+    "}",
+    "});",
+    "@{ warn = $warn; data = @{ memoryModules = $modules } }",
+    "};",
+    "$itpStorage = {",
+    "$disks = @();",
+    "$physical = @();",
+    "$err = $null;",
+    "try {",
+    "$disks = @(Get-Disk -ErrorAction SilentlyContinue -ErrorVariable err);",
+    "if ($err -and $disks.Count -eq 0) { Add-Gap 'Get-Disk could not be read' $err[0] }",
+    "} catch { Add-Gap 'Get-Disk could not be read' $_ };",
+    "$err = $null;",
+    "try {",
+    "$physical = @(Get-PhysicalDisk -ErrorAction SilentlyContinue -ErrorVariable err);",
+    "if ($err -and $physical.Count -eq 0) { Add-Gap 'Get-PhysicalDisk could not be read' $err[0] }",
+    "} catch { Add-Gap 'Get-PhysicalDisk could not be read' $_ };",
+    "$storage = @();",
+    "foreach ($pd in $physical) {",
+    "$serial = Get-CleanSerial $pd.SerialNumber;",
+    "$adapter = Get-CleanSerial $pd.AdapterSerialNumber;",
+    "if (-not $adapter) {",
+    "$same = @($disks | Where-Object { ([string]$_.Number -eq [string]$pd.DeviceId) -and ((Get-CleanSerial $_.SerialNumber) -eq $serial) -and ($_.FriendlyName -eq $pd.FriendlyName) });",
+    "if ($same.Count -eq 1) { $adapter = Get-CleanSerial $same[0].AdapterSerialNumber }",
+    "};",
+    "if ($adapter -and $serial -and ($adapter -eq $serial)) { $adapter = $null };",
+    "$storage += [PSCustomObject]@{",
+    "model = $pd.FriendlyName;",
+    "sizeGB = [math]::Round($pd.Size / 1GB, 2);",
+    "serialNumber = $serial;",
+    "adapterSerialNumber = $adapter;",
+    "mediaType = [string]$pd.MediaType;",
+    "busType = [string]$pd.BusType;",
+    "healthStatus = [string]$pd.HealthStatus",
+    "}",
+    "};",
+    "if ($storage.Count -eq 0) {",
+    "$storage = @(Get-Cim Win32_DiskDrive | ForEach-Object {",
+    "[PSCustomObject]@{",
+    "model = $_.Model;",
+    "sizeGB = [math]::Round($_.Size / 1GB, 2);",
+    "serialNumber = Get-CleanSerial $_.SerialNumber;",
+    "adapterSerialNumber = $null;",
+    "mediaType = $null;",
+    "busType = [string]$_.InterfaceType;",
+    "healthStatus = $null",
+    "}",
+    "});",
+    "if ($storage.Count -gt 0) { Add-Gap 'Storage details come from Win32_DiskDrive: media type, health and adapter serial numbers are not available' }",
+    "};",
+    "$external = @();",
+    "foreach ($d in $disks) {",
+    "if ($d.BusType -eq 'USB') {",
+    "$s = Get-CleanSerial $d.SerialNumber;",
+    "$a = Get-CleanSerial $d.AdapterSerialNumber;",
+    "if ($a -and $s -and ($a -eq $s)) { $a = $null };",
+    "$external += [PSCustomObject]@{ model = $d.FriendlyName; sizeGB = [math]::Round($d.Size / 1GB, 2); serialNumber = $s; adapterSerialNumber = $a }",
+    "}",
+    "};",
+    "@{ warn = $warn; data = @{ storage = $storage; externalDrives = $external } }",
+    "};",
+    "$itpDevices = {",
+    "$video = @(Get-Cim Win32_VideoController | ForEach-Object {",
+    "$vram = $null;",
+    "if ($_.AdapterRAM) { $vram = [math]::Round($_.AdapterRAM / 1GB, 2) };",
+    "[PSCustomObject]@{ name = $_.Name; vramGB = $vram }",
+    "});",
+    "$optical = @(Get-Cim Win32_CDROMDrive | ForEach-Object { $_.Caption });",
+    "$audio = @(Get-Cim Win32_SoundDevice | ForEach-Object { $_.Name });",
+    "@{ warn = $warn; data = @{ video = $video; optical = $optical; audioDevices = $audio } }",
+    "};",
+    "$itpPrinters = {",
+    "$printers = @(Get-Cim Win32_Printer | ForEach-Object { $_.Name });",
+    "@{ warn = $warn; data = @{ printers = $printers } }",
+    "};",
+    "$itpMonitors = {",
+    "$monitors = @();",
+    "foreach ($m in @(Get-Cim WmiMonitorID 'root\\wmi')) {",
+    "$mfg = -join ($m.ManufacturerName | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ });",
+    "$nm = -join ($m.UserFriendlyName | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ });",
+    "$sn = -join ($m.SerialNumberID | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ });",
+    "$monitors += [PSCustomObject]@{ manufacturer = $mfg; model = $nm; serialNumber = $sn }",
+    "};",
+    "@{ warn = $warn; data = @{ monitors = $monitors } }",
+    "};",
+    "$itpPeripherals = {",
+    "$keyboards = @(Get-Cim Win32_Keyboard);",
+    "$mice = @(Get-Cim Win32_PointingDevice);",
+    "$pnpAll = @(Get-Cim Win32_PnPEntity);",
+    "function Get-InputLabels($devices, [string]$pnpClass, [string]$fallback) {",
+    "$labels = @();",
+    "foreach ($dev in $devices) {",
+    "$name = [string]$dev.Name;",
+    "if ($dev.Description) { $name = [string]$dev.Description };",
+    "if (-not $name) { $name = $fallback };",
+    "$deviceId = [string]$dev.DeviceID;",
+    "$isWireless = $false;",
+    "if ($deviceId -match '(?i)^BTH|Bluetooth') { $isWireless = $true };",
+    "if (-not $isWireless) {",
+    "foreach ($p in $pnpAll) {",
+    "if ($p.DeviceID -eq $deviceId -or ($p.PNPClass -eq $pnpClass -and $p.Name -eq $name)) {",
+    "if (([string]$p.DeviceID) -match '(?i)^BTH' -or ([string]$p.Name) -match '(?i)Bluetooth|Wireless|2\\.4.?G|Receiver|Unifying|Bolt') { $isWireless = $true };",
+    "break",
+    "}",
+    "}",
+    "};",
+    "if ($isWireless) { $labels += ($name + ' (Wireless)') } else { $labels += ($name + ' (Wired)') }",
+    "};",
+    "if ($labels.Count -gt 0) { return (($labels | Select-Object -Unique) -join ', ') };",
+    "return $null",
+    "};",
+    "$keyboard = Get-InputLabels $keyboards 'Keyboard' 'Keyboard';",
+    "$pointing = Get-InputLabels $mice 'Mouse' 'Pointing Device';",
+    "$webcam = @($pnpAll | Where-Object { $_.Name -match 'camera|webcam' } | ForEach-Object { $_.Name } | Select-Object -Unique);",
+    "@{ warn = $warn; data = @{ keyboard = $keyboard; pointingDevice = $pointing; webcam = $webcam } }",
+    "};",
+    "$itpNetwork = {",
+    "$adapters = @();",
+    "$adaptersOk = $true;",
+    "$err = $null;",
+    "try {",
+    "$adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue -ErrorVariable err);",
+    "if ($err -and $adapters.Count -eq 0) { $adaptersOk = $false; Add-Gap 'Get-NetAdapter could not be read' $err[0] }",
+    "} catch { $adaptersOk = $false; Add-Gap 'Get-NetAdapter could not be read' $_ };",
+    "$hasWifi = @($adapters | Where-Object { $_.NdisPhysicalMedium -eq 9 -or $_.Name -match 'wi-?fi|wireless' -or $_.InterfaceDescription -match 'wi-?fi|wireless' }).Count -gt 0;",
+    "$hasLan = @($adapters | Where-Object { ($_.MediaType -eq '802.3' -or $_.NdisPhysicalMedium -eq 14) -and $_.Name -notmatch 'wi-?fi|wireless' -and $_.InterfaceDescription -notmatch 'wi-?fi|wireless' }).Count -gt 0;",
+    "$types = @();",
+    "if ($hasWifi) { $types += 'WiFi' };",
+    "if ($hasLan) { $types += 'LAN' };",
+    "$connType = $null;",
+    "if ($types.Count -gt 0) { $connType = $types -join ' / ' } elseif ($adaptersOk) { $connType = 'Not detected' };",
+    "$active = $null;",
+    "$err = $null;",
+    "try {",
+    "$active = Get-NetIPConfiguration -ErrorAction SilentlyContinue -ErrorVariable err | Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1;",
+    "if ($err -and -not $active) { Add-Gap 'Get-NetIPConfiguration could not be read' $err[0] }",
+    "} catch { Add-Gap 'Get-NetIPConfiguration could not be read' $_ };",
+    "$ipv4 = $null; $gateway = $null; $dns = $null; $subnet = $null;",
+    "if ($active) {",
+    "$ipv4 = ($active.IPv4Address | Select-Object -First 1).IPAddress;",
+    "$gateway = ($active.IPv4DefaultGateway | Select-Object -First 1).NextHop;",
+    "$dns = ($active.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | Select-Object -First 1).ServerAddresses -join ', ';",
+    "$prefixLen = ($active.IPv4Address | Select-Object -First 1).PrefixLength;",
+    "if ($prefixLen) { $subnet = ([System.Net.IPAddress]([math]::Pow(2,32) - [math]::Pow(2,32-$prefixLen))).IPAddressToString }",
+    "};",
+    "@{ warn = $warn; data = @{ connectionType = $connType; ipv4Address = $ipv4; subnetMask = $subnet; defaultGateway = $gateway; preferredDNS = $dns } }",
+    "};",
+    "$itpAccounts = {",
+    "$adminNames = @();",
+    "$err = $null;",
+    "try {",
+    "$adminNames = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue -ErrorVariable err | ForEach-Object { $_.Name });",
+    "if ($err) { Add-Gap 'Administrators group membership could not be fully read' $err[0] }",
+    "} catch { Add-Gap 'Administrators group membership could not be read' $_ };",
+    "$localUsers = @();",
+    "$err = $null;",
+    "try {",
+    "$allUsers = @(Get-LocalUser -ErrorAction SilentlyContinue -ErrorVariable err);",
+    "if ($err -and $allUsers.Count -eq 0) { Add-Gap 'Local user accounts could not be read' $err[0] };",
+    "foreach ($u in $allUsers) {",
+    "if ($u.Enabled -eq $true) { $localUsers += [PSCustomObject]@{ name = $u.Name; isAdmin = ($adminNames -contains ($env:COMPUTERNAME + '\\' + $u.Name)) } }",
+    "}",
+    "} catch { Add-Gap 'Local user accounts could not be read' $_ };",
+    "$usb = $null;",
+    "try {",
+    "$usbStart = (Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\USBSTOR' -Name Start -ErrorAction Stop).Start;",
+    "if ($usbStart -eq 4) { $usb = 'Disabled' } else { $usb = 'Enabled' }",
+    "} catch { Add-Gap 'USB storage policy could not be read' $_ };",
+    "@{ warn = $warn; data = @{ localUsers = $localUsers; usbStorage = $usb } }",
+    "};",
+    "$itpSoftware = {",
+    "$paths = @(",
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',",
+    "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',",
+    "'Registry::HKEY_USERS\\*\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
+    ");",
+    "$apps = New-Object System.Collections.ArrayList;",
+    "foreach ($p in $paths) {",
+    "try {",
+    "foreach ($i in @(Get-ItemProperty -Path $p -ErrorAction SilentlyContinue)) {",
+    "if ($i.DisplayName) { [void]$apps.Add([PSCustomObject]@{ name = [string]$i.DisplayName; version = [string]$i.DisplayVersion }) }",
+    "}",
+    "} catch { Add-Gap 'A software registry location could not be read' $_ }",
+    "};",
+    "if ($apps.Count -eq 0) { Add-Gap 'No installed software entries could be read' };",
+    "$installed = @($apps | Sort-Object name -Unique);",
+    "$checklist = @(",
+    "'Visual Basic 6(Manual Check)', 'AnyDesk', 'Google Chrome', 'Foxit PDF Reader', 'HWiNFO', 'WPS', 'Zoom', '7-Zip', 'Hamachi',",
+    "'MySQL Connector', 'Google Drive', 'pCloud', 'MySQL Tools', 'MySQL Server', 'SmartPSS', 'Viber', 'WhatsApp', 'SIDConnect',",
+    "'FortiClient', 'Wazuh', 'MySQL Connector Net', 'Microsoft Access Database Engine', 'SAP Crystal Reports Runtime', 'DigitalPersona'",
+    ");",
+    "$checklistResult = @{};",
+    "if ($apps.Count -gt 0) {",
+    "foreach ($item in $checklist) {",
+    "$pattern = [Regex]::Escape($item);",
+    "$hit = $null;",
+    "foreach ($app in $installed) { if ($app.name -match $pattern) { $hit = $app; break } };",
+    "if ($hit) { $checklistResult[$item] = [string]$hit.version } else { $checklistResult[$item] = $null }",
+    "}",
+    "};",
+    "@{ warn = $warn; data = @{ installedSoftwareChecklist = $checklistResult; installedSoftwareAll = $installed } }",
+    "};",
+    "$itpRestore = {",
+    "$restorePointDate = $null;",
+    "try {",
+    "$rp = Get-ComputerRestorePoint -ErrorAction Stop | Sort-Object CreationTime -Descending | Select-Object -First 1;",
+    "if ($rp) { $restorePointDate = $rp.ConvertToDateTime($rp.CreationTime).ToString('yyyy-MM-dd HH:mm:ss') }",
+    "} catch { Add-Gap 'Restore points could not be read' $_ };",
+    "@{ warn = $warn; data = @{ restorePointDate = $restorePointDate } }",
+    "};",
+    "$itpProductKey = {",
+    "$productKey = 'Not retrievable - check Settings > Activation';",
+    "try {",
+    "$raw = (Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' -Name DigitalProductId -ErrorAction Stop).DigitalProductId;",
+    "if ($raw -and $raw.Length -ge 67) {",
+    "$b = [byte[]]$raw[52..66];",
+    "$hasN = (($b[14] -band 8) -ne 0);",
+    "$b[14] = [byte]($b[14] -band 247);",
+    "$map = 'BCDFGHJKMPQRTVWXY2346789';",
+    "$key = '';",
+    "$last = 0;",
+    "for ($i = 24; $i -ge 0; $i--) {",
+    "$r = 0;",
+    "for ($j = 14; $j -ge 0; $j--) {",
+    "$r = ($r * 256) + $b[$j];",
+    "$b[$j] = [byte][math]::Floor($r / 24);",
+    "$r = $r % 24",
+    "};",
+    "$key = [string]$map[$r] + $key;",
+    "$last = $r",
+    "};",
+    "if ($hasN) { $key = $key.Substring(1).Insert($last, 'N') };",
+    "for ($i = 5; $i -lt $key.Length; $i += 6) { $key = $key.Insert($i, '-') };",
+    "$productKey = $key",
+    "} else { Add-Gap 'Windows product key data is not present' }",
+    "} catch { Add-Gap 'Windows product key could not be read' $_ };",
+    "@{ warn = $warn; data = @{ productKey = $productKey } }",
+    "};",
+    "$itpSections = [ordered]@{",
+    "storage = @{ lane = 'module'; limit = 60; body = $itpStorage };",
+    "software = @{ lane = 'cim'; limit = 60; body = $itpSoftware };",
+    "peripherals = @{ lane = 'cim'; limit = 60; body = $itpPeripherals };",
+    "network = @{ lane = 'module'; limit = 45; body = $itpNetwork };",
+    "accounts = @{ lane = 'module'; limit = 45; body = $itpAccounts };",
+    "system = @{ lane = 'cim'; limit = 60; body = $itpSystem };",
+    "memory = @{ lane = 'cim'; limit = 45; body = $itpMemory };",
+    "devices = @{ lane = 'cim'; limit = 45; body = $itpDevices };",
+    "monitors = @{ lane = 'cim'; limit = 30; body = $itpMonitors };",
+    "printers = @{ lane = 'cim'; limit = 30; body = $itpPrinters };",
+    "restore = @{ lane = 'cim'; limit = 30; body = $itpRestore };",
+    "productKey = @{ lane = 'cim'; limit = 15; body = $itpProductKey }",
+    "};",
+    "try {",
+    "$itpData = @{};",
+    "$itpStatus = @{};",
+    "$itpTimings = @{};",
+    "$itpWarnings = New-Object System.Collections.ArrayList;",
+    "$itpPending = New-Object System.Collections.ArrayList;",
+    "foreach ($n in $itpSections.Keys) { [void]$itpPending.Add($n) };",
+    "$itpRunning = @{};",
+    "$itpPool = [runspacefactory]::CreateRunspacePool(1, $itpSections.Count);",
+    "$itpPool.Open();",
+    "while ($itpPending.Count -gt 0 -or $itpRunning.Count -gt 0) {",
+    "if ($itpStart.ElapsedMilliseconds -gt $itpDeadlineMs) {",
+    "foreach ($n in @($itpRunning.Keys)) {",
+    "[void]$itpRunning[$n].ps.BeginStop($null, $null);",
+    "$itpStatus[$n] = 'timeout';",
+    "$itpTimings[$n] = $itpStart.ElapsedMilliseconds - $itpRunning[$n].started;",
+    "[void]$itpWarnings.Add($n + ': stopped, the overall time limit was reached')",
+    "};",
+    "$itpRunning.Clear();",
+    "foreach ($n in @($itpPending)) { $itpStatus[$n] = 'timeout'; [void]$itpWarnings.Add($n + ': not started, the overall time limit was reached') };",
+    "$itpPending.Clear();",
+    "break",
+    "};",
+    "foreach ($n in @($itpPending)) {",
+    "if ($itpRunning.Count -ge $itpMaxParallel) { break };",
+    "if ($itpSections[$n].lane -eq 'module') {",
+    "$busy = $false;",
+    "foreach ($r in @($itpRunning.Keys)) { if ($itpSections[$r].lane -eq 'module') { $busy = $true } };",
+    "if ($busy) { continue }",
+    "};",
+    "$ps = [PowerShell]::Create();",
+    "$ps.RunspacePool = $itpPool;",
+    "[void]$ps.AddScript($itpInit.ToString() + $itpSections[$n].body.ToString());",
+    "$itpRunning[$n] = @{ ps = $ps; handle = $ps.BeginInvoke(); started = $itpStart.ElapsedMilliseconds };",
+    "$itpPending.Remove($n)",
+    "};",
+    "Start-Sleep -Milliseconds 40;",
+    "foreach ($n in @($itpRunning.Keys)) {",
+    "$job = $itpRunning[$n];",
+    "$ms = $itpStart.ElapsedMilliseconds - $job.started;",
+    "if ($job.handle.IsCompleted) {",
+    "try {",
+    "$out = @($job.ps.EndInvoke($job.handle));",
+    "$res = $out[$out.Count - 1];",
+    "if (-not $res -or -not $res.data) { throw 'The section returned no data.' };",
+    "foreach ($k in @($res.data.Keys)) { $itpData[$k] = $res.data[$k] };",
+    "if ($res.warn.Count -gt 0) {",
+    "$itpStatus[$n] = 'partial';",
+    "foreach ($w in $res.warn) { [void]$itpWarnings.Add($n + ': ' + $w) }",
+    "} else { $itpStatus[$n] = 'ok' }",
+    "} catch {",
+    "$itpStatus[$n] = 'failed';",
+    "[void]$itpWarnings.Add($n + ': collection failed')",
+    "};",
+    "$job.ps.Dispose()",
+    "} elseif ($ms -gt ($itpSections[$n].limit * 1000)) {",
+    "[void]$job.ps.BeginStop($null, $null);",
+    "$itpStatus[$n] = 'timeout';",
+    "[void]$itpWarnings.Add($n + ': timed out after ' + $itpSections[$n].limit + ' s');",
+    "} else { continue };",
+    "$itpTimings[$n] = $ms;",
+    "$itpRunning.Remove($n)",
+    "}",
+    "};",
+    "$itpData.scanStatus = $itpStatus;",
+    "$itpData.scanTimings = $itpTimings;",
+    "$itpData.scanDurationMs = $itpStart.ElapsedMilliseconds;",
+    "$itpData.scanWarnings = @($itpWarnings);",
+    "$itpData.collectedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss');",
+    "$itpJson = $itpData | ConvertTo-Json -Compress -Depth 6;",
+    "$itpJson = [Regex]::Replace($itpJson, '[^\\x20-\\x7E]', [Text.RegularExpressions.MatchEvaluator]{ param($m) ('\\u{0:x4}' -f [int][char]$m.Value) });",
+    "} catch {",
+    "$itpJson = (@{ error = ('The inventory script failed: ' + ([string]$_.Exception.Message)); collectedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') } | ConvertTo-Json -Compress);",
+    "$itpJson = [Regex]::Replace($itpJson, '[^\\x20-\\x7E]', [Text.RegularExpressions.MatchEvaluator]{ param($m) ('\\u{0:x4}' -f [int][char]$m.Value) });",
+    "};",
+    "if ($Global:ItpDebug -eq $true) {",
+    "Write-Host ('Total: ' + $itpStart.ElapsedMilliseconds + ' ms');",
+    "foreach ($n in @($itpStatus.Keys | Sort-Object)) { Write-Host ('{0,-12} {1,-8} {2,7} ms' -f $n, $itpStatus[$n], $itpTimings[$n]) };",
+    "foreach ($w in @($itpWarnings)) { Write-Host ('  note: ' + $w) };",
+    "$itpJson",
+    "} else {",
+    "[Console]::Out.Write($itpJson + [Environment]::NewLine + '#ITPROFILE-END#');",
+    "[Console]::Out.Flush();",
+    "[Environment]::Exit(0)",
+    "}"
+];
+// END GENERATED
+
 /**
- * Collects a full IT-asset inventory via PowerShell, matching the fields
- * used on the "IT Inventory Profile" (SIDC-SS-F-ICT-013) form as closely
- * as can be determined automatically.
+ * Collects the IT-asset inventory for the "IT Inventory Profile" (SIDC-SS-F-ICT-013) form.
  *
- * Fields that require a physical look at the machine
- * (UPS, AVR/AVS, barcode scanner, cash drawer, document scanner,
- * property tags, acquisition cost, etc.) are intentionally left
- * for the technician to fill in on the client side.
+ * Fields that need a physical look at the machine (UPS, AVR/AVS, barcode scanner, cash drawer, document scanner,
+ * property tags, acquisition cost) are left for the technician to fill in on the client side.
  *
- * Individual queries use -ErrorAction SilentlyContinue so one missing
- * WMI class (e.g. no monitor EDID) doesn't blank out the rest of the
- * report; the outer try/catch is only a last-resort safety net.
+ * The script collects in independent sections (see tools/collect.ps1). One section failing or timing out is
+ * reported in scanStatus / scanWarnings and does not stop the others.
  */
 function doGetInventory(reqid) {
     if (process.platform !== 'win32') {
-        sendResult(
-            'inventoryError',
-            false,
-            null,
-            'Platform not supported. Windows only.',
-            reqid
-        );
-
+        sendResult('inventoryError', false, null, 'Platform not supported. Windows only.', reqid);
         return;
     }
 
-    var psCommand =
-        "$ProgressPreference = 'SilentlyContinue'; " +
-        "$WarningPreference = 'SilentlyContinue'; " +
-        "$ErrorActionPreference = 'SilentlyContinue'; " +
+    scan = { reqid: reqid, job: null };
 
-        "try { " +
+    var job = runPowerShell(SCRIPT_LINES.join(' '), function (failure, stdout, stderr) {
+        var current = scan;
+        scan = null;                                  // free the slot first: a result below can never leave it taken
+        if (current == null) { return; }
+        var answerTo = current.reqid;                 // the newest request, if the server asked again while this ran
 
-        "$cs = Get-CimInstance Win32_ComputerSystem; " +
-        "$bios = Get-CimInstance Win32_BIOS; " +
-        "$enclosure = Get-CimInstance Win32_SystemEnclosure; " +
-        "$baseboard = Get-CimInstance Win32_BaseBoard; " +
-        "$os = Get-CimInstance Win32_OperatingSystem; " +
-
-        "$laptopChassis = @(8,9,10,11,12,14,18,21,30,31,32); " +
-        "$isLaptop = $false; " +
-
-        "foreach ($ct in $enclosure.ChassisTypes) { " +
-        "    if ($laptopChassis -contains $ct) { " +
-        "        $isLaptop = $true " +
-        "    } " +
-        "}; " +
-
-        "$builtType = if ($isLaptop) { 'Laptop' } else { 'System Unit' }; " +
-
-        "$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1; " +
-
-        "$cleanSerial = { " +
-        "    param($value) " +
-        "    $serial = ($value -as [string]).Trim(); " +
-        "    if (-not $serial -or $serial -match '^(?i:0+|N/?A|UNKNOWN|NONE|DEFAULT STRING|TO BE FILLED BY O\\.E\\.M\\.)$') { " +
-        "        return $null " +
-        "    } " +
-        "    return $serial " +
-        "}; " +
-
-        "$memModules = @( " +
-        "    Get-CimInstance Win32_PhysicalMemory | " +
-        "    ForEach-Object { " +
-        "        [PSCustomObject]@{ " +
-        "            capacityGB = [math]::Round($_.Capacity / 1GB, 2); " +
-        "            speedMHz = $_.Speed; " +
-        "            manufacturer = ($_.Manufacturer -as [string]).Trim(); " +
-        "            partNumber = ($_.PartNumber -as [string]).Trim(); " +
-        "            serialNumber = & $cleanSerial $_.SerialNumber; " +
-        "            bankLabel = $_.BankLabel; " +
-        "            deviceLocator = $_.DeviceLocator; " +
-        "            tag = $_.Tag; " +
-        "            formFactor = $_.FormFactor " +
-        "        } " +
-        "    } " +
-        "); " +
-
-        "$memTotalGB = if ($os -and $os.TotalVisibleMemorySize) { " +
-        "    [math]::Round(($os.TotalVisibleMemorySize / 1MB), 2) " +
-        "} else { " +
-        "    $null " +
-        "}; " +
-
-        "$diskDriveSerials = @{}; " +
-        "$getDiskSerials = @{}; " +
-
-        "try { " +
-        "    Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | " +
-        "    ForEach-Object { " +
-        "        $rawSerial = ([string]$_.SerialNumber).Trim(); " +
-        "        $adapterSerial = & $cleanSerial $_.AdapterSerialNumber; " +
-        "        $diskSerial = $null; " +
-
-        "        if ($rawSerial -match '^(?i:[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4,})\\.?$') { " +
-        "            if ($adapterSerial) { $diskSerial = $adapterSerial } " +
-        "        } else { " +
-        "            $diskSerial = & $cleanSerial $rawSerial; " +
-        "        } " +
-
-        "        if ($diskSerial) { " +
-        "            $diskDriveSerials[[string]$_.Index] = $diskSerial " +
-        "        } " +
-        "    } " +
-        "} catch {} ; " +
-
-        
-        "$storage = @( " +
-        "    Get-PhysicalDisk -ErrorAction SilentlyContinue | " +
-        "    ForEach-Object { " +
-        "        $rawSerial = ([string]$_.SerialNumber).Trim(); " +
-        "        $rawAdapterSerial = ([string]$_.AdapterSerialNumber).Trim(); " +
-        "        $adapterSerial = & $cleanSerial $rawAdapterSerial; " +
-        "        $physicalDiskSerial = & $cleanSerial $rawSerial; " +
-        "        $serial = $null; " +
-
-        "        if ($rawSerial -match '^(?i:[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4}_[0-9A-F]{4,})\\.?$') { " +
-        "            if ($adapterSerial) { " +
-        "                $serial = $adapterSerial " +
-        "            } " +
-        "            elseif ($diskDriveSerials.ContainsKey([string]$_.DeviceId)) { " +
-        "                $serial = $diskDriveSerials[[string]$_.DeviceId] " +
-        "            } " +
-        "            elseif ($getDiskSerials.ContainsKey([string]$_.DeviceId)) { " +
-        "                $serial = $getDiskSerials[[string]$_.DeviceId] " +
-        "            } " +
-        "        } " +
-        "        else { " +
-        "            $serial = $physicalDiskSerial " +
-        "        }; " +
-
-        "        [PSCustomObject]@{ " +
-        "            model = $_.FriendlyName; " +
-        "            sizeGB = [math]::Round($_.Size / 1GB, 2); " +
-        "            serialNumber = $serial; " +
-        "            mediaType = $_.MediaType; " +
-        "            busType = $_.BusType; " +
-        "            healthStatus = $_.HealthStatus " +
-        "        } " +
-        "    } " +
-        "); " +
-
-        "$video = @( " +
-        "    Get-CimInstance Win32_VideoController | " +
-        "    ForEach-Object { " +
-        "        [PSCustomObject]@{ " +
-        "            name = $_.Name; " +
-        "            vramGB = if ($_.AdapterRAM) { " +
-        "                [math]::Round($_.AdapterRAM / 1GB, 2) " +
-        "            } else { " +
-        "                $null " +
-        "            } " +
-        "        } " +
-        "    } " +
-        "); " +
-
-        "$optical = @( " +
-        "    Get-CimInstance Win32_CDROMDrive | " +
-        "    ForEach-Object { $_.Caption } " +
-        "); " +
-
-        "$keyboard = $null; " +
-        "$pointing = $null; " +
-
-        /*
-         * Keyboard detection.
-         *
-         * Detects:
-         * - Bluetooth
-         * - Wireless
-         * - 2.4GHz receivers
-         * - Logitech Unifying/Bolt receivers
-         */
-        "try { " +
-        "    $keyboardResults = @(); " +
-        "    $keyboards = @(Get-CimInstance Win32_Keyboard -ErrorAction SilentlyContinue); " +
-
-        "    foreach ($kbd in $keyboards) { " +
-        "        $name = if ($kbd.Description) { " +
-        "            [string]$kbd.Description " +
-        "        } else { " +
-        "            [string]$kbd.Name " +
-        "        }; " +
-
-        "        if (-not $name) { " +
-        "            $name = 'Keyboard' " +
-        "        }; " +
-
-        "        $deviceId = [string]$kbd.DeviceID; " +
-        "        $isWireless = $false; " +
-
-        "        if ($deviceId -match '(?i)^BTH|Bluetooth') { " +
-        "            $isWireless = $true " +
-        "        } " +
-
-        "        if (-not $isWireless) { " +
-        "            try { " +
-        "                $pnp = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | " +
-        "                Where-Object { " +
-        "                    $_.DeviceID -eq $deviceId -or " +
-        "                    ($_.PNPClass -eq 'Keyboard' -and $_.Name -eq $name) " +
-        "                } | " +
-        "                Select-Object -First 1; " +
-
-        "                if ($pnp) { " +
-        "                    if ( " +
-        "                        ([string]$pnp.DeviceID) -match '(?i)^BTH' -or " +
-        "                        ([string]$pnp.Name) -match '(?i)Bluetooth|Wireless|2\\.4.?G|Receiver|Unifying|Bolt' " +
-        "                    ) { " +
-        "                        $isWireless = $true " +
-        "                    } " +
-        "                } " +
-        "            } catch {} " +
-        "        } " +
-
-        "        if ($isWireless) { " +
-        "            $keyboardResults += ($name + ' (Wireless)'); " +
-        "        } else { " +
-        "            $keyboardResults += ($name + ' (Wired)'); " +
-        "        } " +
-        "    } " +
-
-        "    if ($keyboardResults.Count -gt 0) { " +
-        "        $keyboard = ($keyboardResults | Select-Object -Unique) -join ', '; " +
-        "    } else { " +
-        "        $keyboard = $null; " +
-        "    } " +
-        "} catch { " +
-        "    $keyboard = $null; " +
-        "}; " +
-
-        /*
-         * Mouse / pointing-device detection.
-         */
-        "try { " +
-        "    $mouseResults = @(); " +
-        "    $mice = @(Get-CimInstance Win32_PointingDevice -ErrorAction SilentlyContinue); " +
-
-        "    foreach ($mouse in $mice) { " +
-        "        $name = if ($mouse.Description) { " +
-        "            [string]$mouse.Description " +
-        "        } else { " +
-        "            [string]$mouse.Name " +
-        "        }; " +
-
-        "        if (-not $name) { " +
-        "            $name = 'Pointing Device' " +
-        "        }; " +
-
-        "        $deviceId = [string]$mouse.DeviceID; " +
-        "        $isWireless = $false; " +
-
-        "        if ($deviceId -match '(?i)^BTH|Bluetooth') { " +
-        "            $isWireless = $true " +
-        "        } " +
-
-        "        if (-not $isWireless) { " +
-        "            try { " +
-        "                $pnp = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | " +
-        "                Where-Object { " +
-        "                    $_.DeviceID -eq $deviceId -or " +
-        "                    ($_.PNPClass -eq 'Mouse' -and $_.Name -eq $name) " +
-        "                } | " +
-        "                Select-Object -First 1; " +
-
-        "                if ($pnp) { " +
-        "                    if ( " +
-        "                        ([string]$pnp.DeviceID) -match '(?i)^BTH' -or " +
-        "                        ([string]$pnp.Name) -match '(?i)Bluetooth|Wireless|2\\.4.?G|Receiver|Unifying|Bolt' " +
-        "                    ) { " +
-        "                        $isWireless = $true " +
-        "                    } " +
-        "                } " +
-        "            } catch {} " +
-        "        } " +
-
-        "        if ($isWireless) { " +
-        "            $mouseResults += ($name + ' (Wireless)'); " +
-        "        } else { " +
-        "            $mouseResults += ($name + ' (Wired)'); " +
-        "        } " +
-        "    } " +
-
-        "    if ($mouseResults.Count -gt 0) { " +
-        "        $pointing = ($mouseResults | Select-Object -Unique) -join ', '; " +
-        "    } else { " +
-        "        $pointing = $null; " +
-        "    } " +
-        "} catch { " +
-        "    $pointing = $null; " +
-        "}; " +
-
-        "$monitors = @(); " +
-
-        "try { " +
-        "    $edids = @(Get-CimInstance WmiMonitorID -Namespace root\\wmi); " +
-
-        "    foreach ($m in $edids) { " +
-        "        $mfg = -join ( " +
-        "            $m.ManufacturerName | " +
-        "            Where-Object { $_ -ne 0 } | " +
-        "            ForEach-Object { [char]$_ } " +
-        "        ); " +
-
-        "        $nm = -join ( " +
-        "            $m.UserFriendlyName | " +
-        "            Where-Object { $_ -ne 0 } | " +
-        "            ForEach-Object { [char]$_ } " +
-        "        ); " +
-
-        "        $sn = -join ( " +
-        "            $m.SerialNumberID | " +
-        "            Where-Object { $_ -ne 0 } | " +
-        "            ForEach-Object { [char]$_ } " +
-        "        ); " +
-
-        "        $monitors += [PSCustomObject]@{ " +
-        "            manufacturer = $mfg; " +
-        "            model = $nm; " +
-        "            serialNumber = $sn " +
-        "        } " +
-        "    } " +
-        "} catch {} ; " +
-
-        "$printers = @( " +
-        "    Get-CimInstance Win32_Printer | " +
-        "    ForEach-Object { $_.Name } " +
-        "); " +
-
-        "$externalDrives = @(); " +
-
-        "try { " +
-        "    Get-Disk | " +
-        "    Where-Object { $_.BusType -eq 'USB' } | " +
-        "    ForEach-Object { " +
-        "        $externalDrives += [PSCustomObject]@{ " +
-        "            model = $_.FriendlyName; " +
-        "            sizeGB = [math]::Round($_.Size / 1GB, 2); " +
-        "            serialNumber = & $cleanSerial $_.SerialNumber " +
-        "        } " +
-        "    } " +
-        "} catch {} ; " +
-
-        "$webcam = @( " +
-        "    Get-CimInstance Win32_PnPEntity | " +
-        "    Where-Object { $_.Name -match 'camera|webcam' } | " +
-        "    ForEach-Object { $_.Name } | " +
-        "    Select-Object -Unique " +
-        "); " +
-
-        "$audioDevices = @( " +
-        "    Get-CimInstance Win32_SoundDevice | " +
-        "    ForEach-Object { $_.Name } " +
-        "); " +
-
-        "$builtCategory = if ($os -and $os.ProductType -eq 1) { " +
-        "    'Terminal' " +
-        "} else { " +
-        "    'Server' " +
-        "}; " +
-
-        "$procArch = if ([Environment]::Is64BitOperatingSystem) { " +
-        "    '64-based' " +
-        "} else { " +
-        "    '86-based' " +
-        "}; " +
-
-        "$osSystemType = if ($os) { " +
-        "    $os.OSArchitecture " +
-        "} else { " +
-        "    $null " +
-        "}; " +
-
-        /*
-         * Windows Product Key
-         *
-         * Uses the supplied Get-ProductKey algorithm based on
-         * DigitalProductId instead of OA3xOriginalProductKey.
-         */
-        "$productKey = $null; " +
-
-        "function Get-ProductKey { " +
-        "    [cmdletbinding()] " +
-
-        "    Param ( " +
-        "        [parameter(ValueFromPipeLine=$True,ValueFromPipeLineByPropertyName=$True)] " +
-        "        [Alias('CN','__Server','IPAddress','Server')] " +
-        "        [string[]]$Computername = $Env:Computername " +
-        "    ) " +
-
-        "    Begin { " +
-        "        $map='BCDFGHJKMPQRTVWXY2346789'; " +
-        "        $hklm=2147483650; " +
-        "        $regPath='Software\\Microsoft\\Windows NT\\CurrentVersion'; " +
-        "        $regValue='DigitalProductId' " +
-        "    } " +
-
-        "    Process { " +
-        "        ForEach ($Computer in $Computername) { " +
-
-        "            If (Test-Connection -ComputerName $Computer -Count 1 -Quiet) { " +
-
-        "                Try { " +
-        "                    $OS = Get-WmiObject " +
-        "                        -ComputerName $Computer " +
-        "                        Win32_OperatingSystem " +
-        "                        -ErrorAction Stop " +
-        "                } Catch { " +
-        "                    $OS = New-Object PSObject -Property @{ " +
-        "                        Caption = $_.Exception.Message; " +
-        "                        Version = $_.Exception.Message " +
-        "                    } " +
-        "                } " +
-
-        "                Try { " +
-        "                    $remoteReg = [WMIClass]( " +
-        "                        '\\\\' + $Computer + '\\root\\default:stdRegProv' " +
-        "                    ); " +
-
-        "                    $data = $remoteReg.GetBinaryValue( " +
-        "                        $hklm, " +
-        "                        $regPath, " +
-        "                        $regValue " +
-        "                    ); " +
-
-        "                    $value = ($data.uValue)[51..66]; " +
-        "                    $ProductKey = ''; " +
-
-        "                    for ($i = 24; $i -ge 0; $i--) { " +
-        "                        $r = 0; " +
-
-        "                        for ($j = 14; $j -ge 1; $j--) { " +
-        "                            $r = ($r * 256) + $value[$j]; " +
-        "                            $value[$j] = [math]::Floor([double]($r / 24)); " +
-        "                            $r = $r % 24 " +
-        "                        }; " +
-
-        "                        $ProductKey = $map[$r] + $ProductKey; " +
-
-        "                        if (($i % 5) -eq 0 -and $i -ne 0) { " +
-        "                            $ProductKey = '-' + $ProductKey " +
-        "                        } " +
-        "                    } " +
-
-        "                } Catch { " +
-        "                    $ProductKey = $_.Exception.Message " +
-        "                } " +
-
-        "                New-Object PSObject -Property @{ " +
-        "                    Computername = $Computer; " +
-        "                    ProductKey = $ProductKey; " +
-        "                    OSDescription = $OS.Caption; " +
-        "                    OSVersion = $OS.Version " +
-        "                } " +
-
-        "            } else { " +
-
-        "                New-Object PSObject -Property @{ " +
-        "                    Computername = $Computer; " +
-        "                    ProductKey = 'Unreachable'; " +
-        "                    OSDescription = 'Unreachable'; " +
-        "                    OSVersion = 'Unreachable' " +
-        "                } " +
-        "            } " +
-        "        } " +
-        "    } " +
-        "} " +
-
-        "$productKeyResult = @( " +
-        "    Get-ProductKey -Computername $env:COMPUTERNAME | " +
-        "    Select-Object -First 1 " +
-        "); " +
-
-        "if ( " +
-        "    $productKeyResult -and " +
-        "    $productKeyResult[0].ProductKey -and " +
-        "    $productKeyResult[0].ProductKey -notin @('Unreachable') " +
-        ") { " +
-        "    $productKey = $productKeyResult[0].ProductKey " +
-        "} else { " +
-        "    $productKey = 'Not retrievable - check Settings > Activation' " +
-        "}; " +
-
-        "$physicalAdapters = @( " +
-        "    Get-NetAdapter -Physical -ErrorAction SilentlyContinue " +
-        "); " +
-
-        "$hasWifi = @( " +
-        "    $physicalAdapters | " +
-        "    Where-Object { " +
-        "        $_.NdisPhysicalMedium -eq 9 -or " +
-        "        $_.Name -match 'wi-?fi|wireless' -or " +
-        "        $_.InterfaceDescription -match 'wi-?fi|wireless' " +
-        "    } " +
-        ").Count -gt 0; " +
-
-        "$hasLan = @( " +
-        "    $physicalAdapters | " +
-        "    Where-Object { " +
-        "        ($_.MediaType -eq '802.3' -or $_.NdisPhysicalMedium -eq 14) -and " +
-        "        $_.Name -notmatch 'wi-?fi|wireless' -and " +
-        "        $_.InterfaceDescription -notmatch 'wi-?fi|wireless' " +
-        "    } " +
-        ").Count -gt 0; " +
-
-        "$connectionTypes = @(); " +
-
-        "if ($hasWifi) { " +
-        "    $connectionTypes += 'WiFi' " +
-        "}; " +
-
-        "if ($hasLan) { " +
-        "    $connectionTypes += 'LAN' " +
-        "}; " +
-
-        "$connType = if ($connectionTypes.Count) { " +
-        "    $connectionTypes -join ' / ' " +
-        "} else { " +
-        "    'Not detected' " +
-        "}; " +
-
-        "$activeAdapter = " +
-        "    Get-NetIPConfiguration | " +
-        "    Where-Object { " +
-        "        $_.IPv4DefaultGateway -ne $null -and " +
-        "        $_.NetAdapter.Status -eq 'Up' " +
-        "    } | " +
-        "    Select-Object -First 1; " +
-
-        "$ipv4 = $null; " +
-        "$gateway = $null; " +
-        "$dns = $null; " +
-        "$subnet = $null; " +
-
-        "if ($activeAdapter) { " +
-        "    $ipv4 = ( " +
-        "        $activeAdapter.IPv4Address | " +
-        "        Select-Object -First 1 " +
-        "    ).IPAddress; " +
-
-        "    $gateway = ( " +
-        "        $activeAdapter.IPv4DefaultGateway | " +
-        "        Select-Object -First 1 " +
-        "    ).NextHop; " +
-
-        "    $dns = ( " +
-        "        $activeAdapter.DNSServer | " +
-        "        Where-Object { $_.AddressFamily -eq 2 } | " +
-        "        Select-Object -First 1 " +
-        "    ).ServerAddresses -join ', '; " +
-
-        "    $prefixLen = ( " +
-        "        $activeAdapter.IPv4Address | " +
-        "        Select-Object -First 1 " +
-        "    ).PrefixLength; " +
-
-        "    if ($prefixLen) { " +
-        "        $subnet = ( " +
-        "            [System.Net.IPAddress]( " +
-        "                [math]::Pow(2,32) - " +
-        "                [math]::Pow(2,32-$prefixLen) " +
-        "            ) " +
-        "        ).IPAddressToString " +
-        "    } " +
-        "}; " +
-
-        "$loginName = if ($cs) { " +
-        "    $cs.UserName " +
-        "} else { " +
-        "    $null " +
-        "}; " +
-
-        "if (-not $loginName) { " +
-        "    $loginName = $env:USERNAME " +
-        "}; " +
-
-        "$localUsers = @(); " +
-
-        "try { " +
-        "    $admins = @( " +
-        "        Get-LocalGroupMember -Group 'Administrators' -ErrorAction Stop | " +
-        "        ForEach-Object { $_.Name } " +
-        "    ); " +
-
-        "    Get-LocalUser | " +
-        "    Where-Object { $_.Enabled -eq $true } | " +
-        "    ForEach-Object { " +
-        "        $isAdmin = $admins -contains ( " +
-        "            $env:COMPUTERNAME + '\\' + $_.Name " +
-        "        ); " +
-
-        "        $localUsers += [PSCustomObject]@{ " +
-        "            name = $_.Name; " +
-        "            isAdmin = $isAdmin " +
-        "        } " +
-        "    } " +
-        "} catch {} ; " +
-
-        "$usbStorage = 'Enabled'; " +
-
-        "try { " +
-        "    $usbStart = ( " +
-        "        Get-ItemProperty " +
-        "            -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\USBSTOR' " +
-        "            -Name Start " +
-        "            -ErrorAction Stop " +
-        "    ).Start; " +
-
-        "    if ($usbStart -eq 4) { " +
-        "        $usbStorage = 'Disabled' " +
-        "    } " +
-        "} catch {} ; " +
-
-        "$windowsImageDate = if ($os -and $os.InstallDate) { " +
-        "    $os.InstallDate.ToString('yyyy-MM-dd') " +
-        "} else { " +
-        "    $null " +
-        "}; " +
-
-        "$restorePointDate = $null; " +
-
-        "try { " +
-        "    $rp = " +
-        "        Get-ComputerRestorePoint | " +
-        "        Sort-Object CreationTime -Descending | " +
-        "        Select-Object -First 1; " +
-
-        "    if ($rp) { " +
-        "        $restorePointDate = " +
-        "            $rp.ConvertToDateTime($rp.CreationTime).ToString('yyyy-MM-dd HH:mm:ss') " +
-        "    } " +
-        "} catch {} ; " +
-
-        "$uninstallPaths = @( " +
-        "    'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', " +
-        "    'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*', " +
-        "    'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' " +
-        "); " +
-
-        "$installedRaw = @(); " +
-
-        "foreach ($p in $uninstallPaths) { " +
-        "    try { " +
-        "        $items = Get-ItemProperty $p -ErrorAction SilentlyContinue; " +
-
-        "        foreach ($i in $items) { " +
-        "            if ($i.DisplayName) { " +
-        "                $installedRaw += [PSCustomObject]@{ " +
-        "                    name = [string]$i.DisplayName; " +
-        "                    version = [string]$i.DisplayVersion " +
-        "                } " +
-        "            } " +
-        "        } " +
-        "    } catch {} " +
-        "}; " +
-
-        "$installedRaw = @( " +
-        "    $installedRaw | " +
-        "    Sort-Object name -Unique " +
-        "); " +
-
-        "$checklist = @( " +
-        "    'Visual Basic 6(Manual Check)', " +
-        "    'AnyDesk', " +
-        "    'Google Chrome', " +
-        "    'Foxit PDF Reader', " +
-        "    'HWiNFO', " +
-        "    'WPS', " +
-        "    'Zoom', " +
-        "    '7-Zip', " +
-        "    'Hamachi', " +
-        "    'MySQL Connector', " +
-        "    'Google Drive', " +
-        "    'pCloud', " +
-        "    'MySQL Tools', " +
-        "    'MySQL Server', " +
-        "    'SmartPSS', " +
-        "    'Viber', " +
-        "    'WhatsApp', " +
-        "    'SIDConnect', " +
-        "    'FortiClient', " +
-        "    'Wazuh', " +
-        "    'MySQL Connector Net', " +
-        "    'Microsoft Access Database Engine', " +
-        "    'SAP Crystal Reports Runtime', " +
-        "    'DigitalPersona' " +
-        "); " +
-
-        "$checklistResult = @{}; " +
-
-        "foreach ($item in $checklist) { " +
-        "    $found = " +
-        "        $installedRaw | " +
-        "        Where-Object { $_.name -match [Regex]::Escape($item) } | " +
-        "        Select-Object -First 1; " +
-
-        "    $checklistResult[$item] = if ($found) { " +
-        "        $found.version " +
-        "    } else { " +
-        "        $null " +
-        "    } " +
-        "}; " +
-
-        "$result = @{ " +
-
-        "    builtType = $builtType; " +
-
-        "    manufacturer = if ($cs) { " +
-        "        $cs.Manufacturer " +
-        "    } else { " +
-        "        $null " +
-        "    }; " +
-
-        "    model = if ($cs) { " +
-        "        $cs.Model " +
-        "    } else { " +
-        "        $null " +
-        "    }; " +
-
-        "    serialNumber = if ($bios) { " +
-        "        $bios.SerialNumber " +
-        "    } else { " +
-        "        $null " +
-        "    }; " +
-
-        "    biosVersion = if ($bios) { " +
-        "        $bios.SMBIOSBIOSVersion " +
-        "    } else { " +
-        "        $null " +
-        "    }; " +
-
-        "    motherboard = @{ " +
-        "        manufacturer = if ($baseboard) { " +
-        "            $baseboard.Manufacturer " +
-        "        } else { " +
-        "            $null " +
-        "        }; " +
-
-        "        product = if ($baseboard) { " +
-        "            $baseboard.Product " +
-        "        } else { " +
-        "            $null " +
-        "        }; " +
-
-        "        serialNumber = if ($baseboard) { " +
-        "            $baseboard.SerialNumber " +
-        "        } else { " +
-        "            $null " +
-        "        } " +
-        "    }; " +
-
-        "    cpu = @{ " +
-        "        name = if ($cpu) { " +
-        "            $cpu.Name " +
-        "        } else { " +
-        "            $null " +
-        "        }; " +
-
-        "        manufacturer = if ($cpu) { " +
-        "            $cpu.Manufacturer " +
-        "        } else { " +
-        "            $null " +
-        "        }; " +
-
-        "        cores = if ($cpu) { " +
-        "            $cpu.NumberOfCores " +
-        "        } else { " +
-        "            $null " +
-        "        }; " +
-
-        "        logicalProcessors = if ($cpu) { " +
-        "            $cpu.NumberOfLogicalProcessors " +
-        "        } else { " +
-        "            $null " +
-        "        } " +
-        "    }; " +
-
-        "    memoryModules = $memModules; " +
-        "    memoryTotalGB = $memTotalGB; " +
-        "    storage = $storage; " +
-        "    video = $video; " +
-        "    optical = $optical; " +
-        "    keyboard = $keyboard; " +
-        "    pointingDevice = $pointing; " +
-        "    monitors = $monitors; " +
-        "    printers = $printers; " +
-        "    externalDrives = $externalDrives; " +
-        "    webcam = $webcam; " +
-        "    audioDevices = $audioDevices; " +
-
-        "    builtCategory = $builtCategory; " +
-        "    processorType = $procArch; " +
-
-        "    operatingSystem = if ($os) { " +
-        "        $os.Caption " +
-        "    } else { " +
-        "        $null " +
-        "    }; " +
-
-        "    osVersion = if ($os) { " +
-        "        $os.Version " +
-        "    } else { " +
-        "        $null " +
-        "    }; " +
-
-        "    productKey = $productKey; " +
-        "    systemType = $osSystemType; " +
-        "    ipv4Address = $ipv4; " +
-        "    subnetMask = $subnet; " +
-        "    defaultGateway = $gateway; " +
-        "    preferredDNS = $dns; " +
-        "    connectionType = $connType; " +
-
-        "    computerName = if ($cs) { " +
-        "        $cs.Name " +
-        "    } else { " +
-        "        $null " +
-        "    }; " +
-
-        "    loginName = $loginName; " +
-        "    localUsers = $localUsers; " +
-        "    usbStorage = $usbStorage; " +
-        "    windowsImageDate = $windowsImageDate; " +
-        "    restorePointDate = $restorePointDate; " +
-        "    installedSoftwareChecklist = $checklistResult; " +
-        "    installedSoftwareAll = $installedRaw; " +
-        "    collectedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') " +
-
-        "}; " +
-
-        "$result | ConvertTo-Json -Compress -Depth 6; " +
-
-        "} catch { " +
-        "    $errorResult = @{ " +
-        "        error = $_.Exception.Message; " +
-        "        collectedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') " +
-        "    }; " +
-
-        "    $errorResult | ConvertTo-Json -Compress -Depth 6; " +
-        "    exit 0; " +
-        "}";
-
-    runPowerShell(psCommand, function (err, stdout, stderr) {
         var data = null;
-        var isSuccess = false;
-
-        if (stdout && stdout.length > 0) {
-            try {
-                data = JSON.parse(stdout);
-                isSuccess = !!(data && !data.error);
-            } catch (e) {
-                // Parsing failed
-            }
+        var cut = (typeof stdout === 'string') ? stdout.indexOf(END_MARK) : -1;
+        if (failure == null || cut >= 0) {
+            // The JSON object starts at the first "{" and ends where the end marker begins; anything printed before it
+            // (terminal control codes, a banner added by some security product) is ignored.
+            var start = stdout.indexOf('{');
+            try { data = JSON.parse(stdout.substring(start >= 0 ? start : 0, cut >= 0 ? cut : stdout.length)); } catch (parseErr) { data = null; }
         }
 
-        if (isSuccess) {
-            sendResult(
-                'inventoryData',
-                true,
-                data,
-                null,
-                reqid
-            );
-        } else {
-            var errorDetails = 'PowerShell Execution Failed. ';
-
-            if (err) {
-                errorDetails += 'Exit Code: ' + err + ' | ';
-            }
-
-            if (stderr) {
-                errorDetails += 'StdErr: ' + stderr + ' | ';
-            }
-
-            if (stdout) {
-                errorDetails += 'StdOut: ' + stdout;
-            }
-
-            sendResult(
-                'inventoryError',
-                false,
-                null,
-                errorDetails.substring(0, 2000),
-                reqid
-            );
+        if (data != null && typeof data === 'object' && !data.error) {
+            sendResult('inventoryData', true, data, null, answerTo);
+            return;
         }
+
+        // Never forward raw script output: it can hold the product key and other inventory data. Say what went wrong.
+        var message;
+        if (failure === 'timeout') { message = 'The inventory script did not finish within ' + Math.round(WATCHDOG_MS / 1000) + ' seconds and was stopped.'; }
+        else if (data != null && data.error) { message = String(data.error); }
+        else if (failure != null) { message = String(failure); }
+        else { message = 'The inventory script returned data that could not be read.'; }
+        var firstError = (typeof stderr === 'string') ? stderr.replace(/[\r\n]+/g, ' ').replace(/^\s+|\s+$/g, '').substring(0, 300) : '';
+        if (firstError.length > 0) { message += ' PowerShell said: ' + firstError; }
+        sendResult('inventoryError', false, null, message.substring(0, 2000), answerTo);
     });
+
+    if (scan != null) { scan.job = job; }
 }
 
 /**

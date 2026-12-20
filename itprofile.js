@@ -11,7 +11,7 @@ module.exports.itprofile = function (parent) {
     // self-contained: no closure variables, only pluginHandler.itprofile.* and browser globals.
     obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable',
         'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'removeTab', 'onAccess', 'applyPermissions',
-        'fitResults', 'renderEditable', 'commitEdit', 'setScanning'];
+        'fitResults', 'renderEditable', 'commitEdit', 'setScanning', 'onResultClick', 'onResultKey', 'bindRoot', 'reattach'];
 
     obj.server_startup = function () {
         obj._permsRegistered = obj.registerPermissions();
@@ -46,6 +46,15 @@ module.exports.itprofile = function (parent) {
         }, 10000);
         if (!ph.elCan('deviceTab')) return;
 
+        // Plugins that register their tab after this one make MeshCentral rebuild this page's HTML (see reattach). Once all of
+        // them have run, put this page back as it was, with its handlers, models and typed values.
+        setTimeout(function () { try { pluginHandler.itprofile.reattach(); } catch (e) { } }, 0);
+        if (!document._itprofileEditHandler) {
+            document._itprofileEditHandler = true;
+            document.addEventListener('click', function (event) { try { pluginHandler.itprofile.onResultClick(event); } catch (e) { } }, false);
+            document.addEventListener('keydown', function (event) { try { pluginHandler.itprofile.onResultKey(event); } catch (e) { } }, false);
+        }
+
         var fresh = !document.getElementById('pluginItProfile');
         pluginHandler.registerPluginTab({ tabTitle: 'IT Profile', tabId: 'pluginItProfile' });
         if (fresh) {
@@ -76,9 +85,9 @@ module.exports.itprofile = function (parent) {
         var fieldStyle = 'font-size:12px; padding:1px 4px; box-sizing:border-box;';
 
         var html = ''
-            + '<div style="padding:6px 10px;" id="itprofRoot">'
+            + '<div style="padding:6px 10px;" id="itprofRoot" data-nodeid="' + pluginHandler.itprofile.esc(currentNode._id) + '">'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
-            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.3.0</span></span>'
+            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.3.3</span></span>'
             + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
             + '    <button id="itprofPrintBtn" type="button" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
             + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
@@ -197,7 +206,31 @@ module.exports.itprofile = function (parent) {
         var statusEl = rootEl.querySelector('#itprofStatus');
         var summaryEl = rootEl.querySelector('#itprofSummary');
 
-        if (statusEl) { statusEl.style.color = ''; statusEl.textContent = 'Scan complete. The result stays here until you scan again or refresh the page.'; }
+        // Sections the endpoint could not (fully) collect. The server hands over only the known section names and states.
+        var scanState = (d.scanStatus && typeof d.scanStatus === 'object') ? d.scanStatus : {};
+        var SECTION_LABELS = { system: 'System information', memory: 'Memory', storage: 'Storage', devices: 'Video, optical and audio devices', printers: 'Printers', monitors: 'Monitors', peripherals: 'Keyboard, mouse and webcam', network: 'Network', accounts: 'User accounts and USB policy', software: 'Installed software', restore: 'Restore points', productKey: 'Windows product key' };
+        var STATE_TEXT = { partial: 'collected only in part', failed: 'could not be collected', timeout: 'timed out and was not collected' };
+        var problems = [];
+        for (var secKey in SECTION_LABELS) {
+            if (Object.prototype.hasOwnProperty.call(SECTION_LABELS, secKey) && STATE_TEXT[scanState[secKey]]) problems.push(secKey);
+        }
+        var warnings = (Object.prototype.toString.call(d.scanWarnings) === '[object Array]') ? d.scanWarnings : [];
+
+        // A value the endpoint could not read must not look like "nothing there": say it was not collected.
+        function gap(section, normal) {
+            var st = scanState[section];
+            if (st === 'failed') return 'Not collected (failed)';
+            if (st === 'timeout') return 'Not collected (timed out)';
+            return normal;
+        }
+
+        var secs = (typeof d.scanDurationMs === 'number') ? Math.max(1, Math.round(d.scanDurationMs / 1000)) : 0;
+        if (statusEl) {
+            statusEl.style.color = problems.length ? '#c77700' : '';
+            statusEl.textContent = 'Scan complete' + (secs ? (' in ' + secs + ' s') : '') + '.'
+                + (problems.length ? ' Some items could not be fully collected: see Collection notes.' : '')
+                + ' The result stays here until you scan again or refresh the page.';
+        }
 
         // ---- Build Computer Hardware Information rows ----
         // Each detected physical device receives its own row.
@@ -205,7 +238,7 @@ module.exports.itprofile = function (parent) {
 
         var rows = [
             [d.builtType || 'System Unit', (d.manufacturer || '') + ' ' + (d.model || '') + (d.biosVersion ? (' | BIOS ' + d.biosVersion) : ''), d.serialNumber || '', false],
-            ['Processor', d.cpu ? (d.cpu.name + ' (' + d.cpu.cores + 'C/' + d.cpu.logicalProcessors + 'T)') : '', '', false],
+            ['Processor', (d.cpu && d.cpu.name) ? (d.cpu.name + ' (' + (d.cpu.cores || '?') + 'C/' + (d.cpu.logicalProcessors || '?') + 'T)') : gap('system', ''), '', false],
             ['Motherboard', d.motherboard ? ((d.motherboard.manufacturer || '') + ' ' + (d.motherboard.product || '')) : '', d.motherboard ? (d.motherboard.serialNumber || '') : '', false]
         ];
 
@@ -231,7 +264,17 @@ module.exports.itprofile = function (parent) {
                 ]);
             }
         } else {
-            rows.push(['Memory (RAM)', (d.memoryTotalGB || '?') + 'GB Total', '', false]);
+            rows.push(['Memory (RAM)', (scanState.memory === 'failed' || scanState.memory === 'timeout') ? gap('memory', '') : ((d.memoryTotalGB || '?') + 'GB Total'), '', false]);
+        }
+
+        // "Storage Serial Number | Adapter Serial Number". The two come from different properties on the endpoint and are
+        // never swapped or copied into each other. With only one of them, only that one is shown; with neither, N/A.
+        var STORAGE_SERIAL_HINT = 'Storage Serial Number | Adapter Serial Number';
+        function storageSerial(device) {
+            var parts = [];
+            if (device.serialNumber) parts.push(device.serialNumber);
+            if (device.adapterSerialNumber) parts.push(device.adapterSerialNumber);
+            return parts.length ? parts.join(' | ') : 'N/A';
         }
 
         if (d.storage && d.storage.length) {
@@ -240,15 +283,16 @@ module.exports.itprofile = function (parent) {
                 rows.push([
                     'Storage Device',
                     (storageDevice.model || 'Unknown') + ' ' + (storageDevice.sizeGB || '?') + 'GB (' + (storageDevice.mediaType || '?') + ', ' + (storageDevice.healthStatus || '?') + ')',
-                    storageDevice.serialNumber || '',
-                    false
+                    storageSerial(storageDevice),
+                    false,
+                    STORAGE_SERIAL_HINT
                 ]);
             }
         } else {
-            rows.push(['Storage Device', 'Not detected', '', false]);
+            rows.push(['Storage Device', gap('storage', 'Not detected'), '', false]);
         }
 
-        function addDetectedRows(component, devices, noDeviceText, specification, serialNumber) {
+        function addDetectedRows(component, devices, noDeviceText, specification, serialNumber, serialHint) {
             var deviceList, deviceIdx, device;
             if (!devices || devices.length === 0) {
                 rows.push([component, noDeviceText, '', false]);
@@ -257,23 +301,23 @@ module.exports.itprofile = function (parent) {
             deviceList = Object.prototype.toString.call(devices) === '[object Array]' ? devices : [devices];
             for (deviceIdx = 0; deviceIdx < deviceList.length; deviceIdx++) {
                 device = deviceList[deviceIdx];
-                rows.push([component, specification(device), serialNumber ? serialNumber(device) : '', false]);
+                rows.push([component, specification(device), serialNumber ? serialNumber(device) : '', false, serialHint || '']);
             }
         }
 
-        addDetectedRows('Video Card', d.video, 'Not detected', function (video) {
+        addDetectedRows('Video Card', d.video, gap('devices', 'Not detected'), function (video) {
             return (video.name || 'Unknown') + (video.vramGB ? (' (' + video.vramGB + 'GB)') : '');
         });
-        addDetectedRows('CD / DVD-ROM', d.optical, 'Not detected', function (opticalDrive) {
+        addDetectedRows('CD / DVD-ROM', d.optical, gap('devices', 'Not detected'), function (opticalDrive) {
             return opticalDrive || 'Unknown';
         });
-        addDetectedRows('Keyboard', d.keyboard, 'Not detected', function (keyboard) {
+        addDetectedRows('Keyboard', d.keyboard, gap('peripherals', 'Not detected'), function (keyboard) {
             return keyboard || 'Unknown';
         });
-        addDetectedRows('Mouse', d.pointingDevice, 'Not detected', function (pointingDevice) {
+        addDetectedRows('Mouse', d.pointingDevice, gap('peripherals', 'Not detected'), function (pointingDevice) {
             return pointingDevice || 'Unknown';
         });
-        addDetectedRows('Monitor', d.monitors, 'Not detected (needs active display/driver)', function (monitor) {
+        addDetectedRows('Monitor', d.monitors, gap('monitors', 'Not detected (needs active display/driver)'), function (monitor) {
             return (monitor.manufacturer || '') + ' ' + (monitor.model || '');
         }, function (monitor) {
             return monitor.serialNumber || '';
@@ -287,28 +331,29 @@ module.exports.itprofile = function (parent) {
             ['Cash Drawer', '', '', true]
         ]);
 
-        addDetectedRows('Printer/s', d.printers, 'None detected', function (printer) {
+        addDetectedRows('Printer/s', d.printers, gap('printers', 'None detected'), function (printer) {
             return printer || 'Unknown';
         });
-        addDetectedRows('External / Flash Drive', d.externalDrives, 'None connected at scan time', function (externalDrive) {
+        addDetectedRows('External / Flash Drive', d.externalDrives, gap('storage', scanState.storage === 'partial' ? 'None found (the storage scan was incomplete)' : 'None connected at scan time'), function (externalDrive) {
             return (externalDrive.model || 'Unknown') + ' ' + (externalDrive.sizeGB || '?') + 'GB';
-        }, function (externalDrive) {
-            return externalDrive.serialNumber || '';
-        });
-        addDetectedRows('Webcam', d.webcam, 'Not detected', function (webcam) {
+        }, storageSerial, STORAGE_SERIAL_HINT);
+        addDetectedRows('Webcam', d.webcam, gap('peripherals', 'Not detected'), function (webcam) {
             return webcam || 'Unknown';
         });
-        addDetectedRows('Speaker / Headset', d.audioDevices, 'Not detected', function (audioDevice) {
+        addDetectedRows('Speaker / Headset', d.audioDevices, gap('devices', 'Not detected'), function (audioDevice) {
             return audioDevice || 'Unknown';
         });
 
         var hwRowsHtml = '';
         for (var r = 0; r < rows.length; r++) {
-            var comp = rows[r][0], spec = rows[r][1], serial = rows[r][2], manualOnly = rows[r][3];
+            var comp = rows[r][0], spec = rows[r][1], serial = rows[r][2], manualOnly = rows[r][3], serialHint = rows[r][4] || '';
             hwRowsHtml += '<tr>'
                 + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);">' + esc(comp) + '</td>'
-                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);">' + (manualOnly ? '<input type="text" placeholder="Manual entry" style="width:100%;">' : '<span class="itprofEditableSpec" tabindex="0" title="Click to edit" style="display:block; min-height:16px; cursor:text;">' + esc(spec) + '</span>') + '</td>'
-                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);"><input type="text" value="' + esc(serial) + '" placeholder="Property No." style="width:100%;"></td>'
+                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);">' + (manualOnly ? '<input type="text" placeholder="Manual entry" style="width:100%;">' : '<span class="itprofEditableSpec" tabindex="0" data-orig="' + esc(spec) + '" title="Click to edit" style="display:block; min-height:16px; cursor:text;">' + esc(spec) + '</span>') + '</td>'
+                + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);">' + (serialHint
+                    // Storage serials can hold two values ("storage | adapter"): a wrapping box shows both without widening the table.
+                    ? ('<textarea data-nl="0" rows="1" placeholder="Property No." title="' + esc(serialHint) + '" style="width:100%; box-sizing:border-box; resize:none; overflow:hidden; font:inherit; margin:0;">' + esc(serial) + '</textarea>')
+                    : ('<input type="text" value="' + esc(serial) + '" placeholder="Property No." style="width:100%;">')) + '</td>'
                 + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);"><input type="date" style="width:100%;"></td>'
                 + '<td style="padding:4px 6px; border:1px solid rgba(128,128,128,0.3);"><input type="text" placeholder="Cost" style="width:100%;"></td>'
                 + '</tr>';
@@ -336,22 +381,22 @@ module.exports.itprofile = function (parent) {
 
         // Plain (unescaped) values: they are escaped where they are drawn, and the edit buttons work on these.
         var sysInfoPairs = [
-            ['Built Category', str(d.builtCategory)],
-            ['Processor Type', str(d.processorType)],
-            ['Operative System', str(d.operatingSystem) + ' (' + str(d.osVersion) + ')'],
-            ['Product Key', str(d.productKey)],
-            ['Connection', str(d.connectionType)],
-            ['System Type', str(d.systemType)],
-            ['IPv4 Address', str(d.ipv4Address)],
-            ['Computer Name', str(d.computerName)],
-            ['Subnet Mask', str(d.subnetMask)],
-            ['Login Name', str(d.loginName)],
-            ['Default Gateway', str(d.defaultGateway)],
-            ['User Accounts', str(localUsersStr)],
-            ['Preferred DNS', str(d.preferredDNS)],
-            ['Windows Image Date', str(d.windowsImageDate)],
-            ['USB Storage', str(d.usbStorage)],
-            ['Windows Restore Point Date', str(d.restorePointDate) || 'None found']
+            ['Built Category', str(d.builtCategory) || gap('system', '')],
+            ['Processor Type', str(d.processorType) || gap('system', '')],
+            ['Operative System', (str(d.operatingSystem) || str(d.osVersion)) ? (str(d.operatingSystem) + ' (' + str(d.osVersion) + ')') : gap('system', '')],
+            ['Product Key', str(d.productKey) || gap('productKey', '')],
+            ['Connection', str(d.connectionType) || gap('network', '')],
+            ['System Type', str(d.systemType) || gap('system', '')],
+            ['IPv4 Address', str(d.ipv4Address) || gap('network', '')],
+            ['Computer Name', str(d.computerName) || gap('system', '')],
+            ['Subnet Mask', str(d.subnetMask) || gap('network', '')],
+            ['Login Name', str(d.loginName) || gap('system', '')],
+            ['Default Gateway', str(d.defaultGateway) || gap('network', '')],
+            ['User Accounts', str(localUsersStr) || gap('accounts', '')],
+            ['Preferred DNS', str(d.preferredDNS) || gap('network', '')],
+            ['Windows Image Date', str(d.windowsImageDate) || gap('system', '')],
+            ['USB Storage', str(d.usbStorage) || gap('accounts', '')],
+            ['Windows Restore Point Date', str(d.restorePointDate) || gap('restore', 'None found')]
         ];
         var sysModel = [];
         for (var sp = 0; sp < sysInfoPairs.length; sp++) {
@@ -360,19 +405,31 @@ module.exports.itprofile = function (parent) {
 
         // ---- Software checklist ----
         var swModel = [];
-        if (d.installedSoftwareChecklist) {
-            var keys = Object.keys(d.installedSoftwareChecklist);
+        // The programs the form asks about. Kept in step with the list in tools/collect.ps1 (a test checks that).
+        var CHECKLIST_NAMES = ['Visual Basic 6(Manual Check)', 'AnyDesk', 'Google Chrome', 'Foxit PDF Reader', 'HWiNFO', 'WPS', 'Zoom', '7-Zip', 'Hamachi', 'MySQL Connector', 'Google Drive', 'pCloud', 'MySQL Tools', 'MySQL Server', 'SmartPSS', 'Viber', 'WhatsApp', 'SIDConnect', 'FortiClient', 'Wazuh', 'MySQL Connector Net', 'Microsoft Access Database Engine', 'SAP Crystal Reports Runtime', 'DigitalPersona'];
+        var checklistFromScan = !!(d.installedSoftwareChecklist && Object.keys(d.installedSoftwareChecklist).length > 0);
+        var checklist = d.installedSoftwareChecklist;
+        if (!checklistFromScan) {                              // software could not be read: list every program, none ticked, all editable
+            checklist = {};
+            for (var cn = 0; cn < CHECKLIST_NAMES.length; cn++) checklist[CHECKLIST_NAMES[cn]] = null;
+        }
+        if (checklist) {
+            var keys = Object.keys(checklist);
             for (var ck = 0; ck < keys.length; ck++) {
-                var found = d.installedSoftwareChecklist[keys[ck]];
-                swModel.push({ name: keys[ck], on: !!found, v: found ? String(found) : '', oOn: !!found, oV: found ? String(found) : '' });
+                var found = checklist[keys[ck]];
+                // null = not installed; "" = installed but the program records no version; otherwise the version
+                var isOn = (found !== null && found !== undefined && found !== false);
+                swModel.push({ name: keys[ck], on: isOn, v: found ? String(found) : '', oOn: isOn, oV: found ? String(found) : '' });
             }
         }
 
-        var allSoftwareHtml = '<details class="itprofAllSoftware" style="margin-top:8px;"><summary style="cursor:pointer;">All detected installed programs (' + (d.installedSoftwareAll ? d.installedSoftwareAll.length : 0) + ')</summary>'
+        var allSoftware = (Object.prototype.toString.call(d.installedSoftwareAll) === '[object Array]') ? d.installedSoftwareAll : [];
+        var allSoftwareHtml = '<details class="itprofAllSoftware" style="margin-top:8px;"><summary style="cursor:pointer;">All detected installed programs (' + allSoftware.length + ')</summary>'
             + '<div class="itprofAllSoftwareList" style="max-height:180px; overflow-y:auto; font-size:12px; margin-top:6px;">';
-        if (d.installedSoftwareAll) {
-            for (var asIdx = 0; asIdx < d.installedSoftwareAll.length; asIdx++) {
-                var sw = d.installedSoftwareAll[asIdx];
+        {
+            for (var asIdx = 0; asIdx < allSoftware.length; asIdx++) {
+                var sw = allSoftware[asIdx];
+                if (!sw || typeof sw !== 'object') continue;
                 allSoftwareHtml += '<div>' + esc(sw.name) + (sw.version ? (' <span style="opacity:0.6;">v' + esc(sw.version) + '</span>') : '') + '</div>';
             }
         }
@@ -393,11 +450,33 @@ module.exports.itprofile = function (parent) {
             return '<div style="' + titleStyle + '"><span>' + title + '</span><span data-btns="' + sec + '" style="display:inline-flex; gap:2px;"></span></div>';
         }
 
-        var summaryHtml = ''
+        // Collection notes: which parts of the inventory are missing or incomplete, and why. Printed with the form.
+        var notesHtml = '';
+        if (problems.length || warnings.length) {
+            notesHtml = '<div class="itprofNotes" style="' + sectionStyle + ' border-color:#c77700;"><div style="' + titleStyle + '">Collection notes</div>'
+                + '<div style="font-size:12px;">Some parts of this inventory could not be collected in full. A blank or "Not collected" value means unknown, not absent.</div><ul style="margin:4px 0 0 18px; padding:0; font-size:12px;">';
+            for (var pn = 0; pn < problems.length; pn++) notesHtml += '<li><b>' + esc(SECTION_LABELS[problems[pn]]) + '</b>: ' + esc(STATE_TEXT[scanState[problems[pn]]]) + '</li>';
+            for (var wn = 0; wn < warnings.length; wn++) notesHtml += '<li style="opacity:0.8;">' + esc(warnings[wn]) + '</li>';
+            notesHtml += '</ul></div>';
+        }
+        // Per-section collection time on the endpoint: for finding out what makes a scan slow. Not printed.
+        var timingHtml = '';
+        if (d.scanTimings && typeof d.scanTimings === 'object') {
+            var timingParts = [];
+            for (var tk in SECTION_LABELS) {
+                if (Object.prototype.hasOwnProperty.call(SECTION_LABELS, tk) && typeof d.scanTimings[tk] === 'number') timingParts.push(esc(SECTION_LABELS[tk]) + ': ' + (Math.round(d.scanTimings[tk] / 100) / 10) + ' s');
+            }
+            if (timingParts.length) timingHtml = '<details class="itprofTimings" style="margin-top:6px; font-size:12px; opacity:0.75;"><summary style="cursor:pointer;">Scan timing' + (secs ? (' (' + secs + ' s on the device)') : '') + '</summary><div>' + timingParts.join('<br>') + '</div></details>';
+        }
+        var swGapNote = (scanState.software === 'failed' || scanState.software === 'timeout' || !checklistFromScan)
+            ? '<div style="font-size:12px; color:#c77700; margin-bottom:4px;">The installed-software list could not be collected, so nothing here is confirmed. Unticked does not mean not installed; tick the programs that are installed.</div>' : '';
+
+        var summaryHtml = notesHtml
             + '<div style="' + sectionStyle + '"><div style="' + titleStyle + '">Computer Hardware Information</div>' + hwTableHtml + '</div>'
             + '<div style="' + sectionStyle + '">' + editableTitle('System Information', 'sys') + '<div data-body="sys"></div></div>'
-            + '<div style="' + sectionStyle + '">' + editableTitle('Software Applications Installed', 'sw') + '<div data-body="sw"></div>' + allSoftwareHtml + '</div>'
+            + '<div style="' + sectionStyle + '">' + editableTitle('Software Applications Installed', 'sw') + swGapNote + '<div data-body="sw"></div>' + allSoftwareHtml + '</div>'
             + '<div style="' + sectionStyle + '"><div style="' + titleStyle + '">Sign-off</div>' + signoffHtml + '</div>'
+            + timingHtml
             + '<div style="margin-top:6px; opacity:0.6; font-size:12px; text-align:right;"><i>Scanned at: ' + esc(d.collectedAt) + '</i></div>';
 
         if (summaryEl) summaryEl.innerHTML = summaryHtml;
@@ -418,83 +497,132 @@ module.exports.itprofile = function (parent) {
         var pBtn = rootEl.querySelector('#itprofPrintBtn');
         if (pBtn) pBtn.disabled = !ph.elCan('deviceTab', rootEl._nodeid) || !ph.elCan('runScan', rootEl._nodeid);
 
-        if (summaryEl) {
-            summaryEl.onclick = function (event) {
-                var target = event ? (event.target || event.srcElement) : null;
-                var ph2 = pluginHandler.itprofile;
-
-                // edit / save / cancel buttons in the section headers
-                var editBtn = (target && target.closest) ? target.closest('button[data-act]') : null;
-                if (editBtn) {
-                    if (event.preventDefault) event.preventDefault();
-                    var holder = document.getElementById('itprofRoot');
-                    if (!ph2.elCan('deviceTab') || !ph2.elCan('runScan') || !holder || !holder._itp) return;
-                    var section = editBtn.getAttribute('data-sec'), act = editBtn.getAttribute('data-act');
-                    if (section !== 'sys' && section !== 'sw') return;
-                    if (act === 'edit') { holder._itp.editing[section] = true; ph2.renderEditable(holder, section, true); }
-                    else if (act === 'save' || act === 'cancel') { ph2.commitEdit(holder, section, act === 'save'); }
-                    return;
-                }
-
-                if (!target || target.className !== 'itprofEditableSpec') return;
-
-                var oldValue = target.textContent || target.innerText || '';
-                var editor = document.createElement(oldValue.length > 80 ? 'textarea' : 'input');
-                editor.type = 'text';
-                editor.value = oldValue;
-                editor.style.width = '100%';
-                editor.style.boxSizing = 'border-box';
-                if (editor.tagName.toLowerCase() === 'textarea') {
-                    editor.rows = 3;
-                }
-
-                function saveSpecification() {
-                    if (!editor.parentNode) return;
-                    var replacement = document.createElement('span');
-                    replacement.className = 'itprofEditableSpec';
-                    replacement.tabIndex = 0;
-                    replacement.title = 'Click to edit';
-                    replacement.style.display = 'block';
-                    replacement.style.minHeight = '16px';
-                    replacement.style.cursor = 'text';
-                    replacement.appendChild(document.createTextNode(editor.value));
-                    editor.parentNode.replaceChild(replacement, editor);
-                }
-
-                editor.onblur = saveSpecification;
-                editor.onkeydown = function (keyEvent) {
-                    keyEvent = keyEvent || window.event;
-                    if (keyEvent.keyCode === 13 && editor.tagName.toLowerCase() !== 'textarea') {
-                        if (keyEvent.preventDefault) keyEvent.preventDefault();
-                        saveSpecification();
-                    } else if (keyEvent.keyCode === 27) {
-                        editor.value = oldValue;
-                        saveSpecification();
-                    }
-                };
-
-                target.parentNode.replaceChild(editor, target);
-                editor.focus();
-                if (editor.select) editor.select();
-            };
-
-            // Enter saves and Escape cancels while a section header's editor is open
-            summaryEl.onkeydown = function (event) {
-                var t = event ? event.target : null, ph2 = pluginHandler.itprofile;
-                if (!t || !t.closest || !(event.key === 'Enter' || event.key === 'Escape')) return;
-                var body = t.closest('[data-body]');
-                var holder = document.getElementById('itprofRoot');
-                if (!body || !holder || !holder._itp || t.tagName !== 'INPUT' || t.type === 'checkbox') return;
-                var section = body.getAttribute('data-body');
-                if (!holder._itp.editing[section] || !ph2.elCan('runScan')) return;
-                if (event.preventDefault) event.preventDefault();
-                ph2.commitEdit(holder, section, event.key === 'Enter');
-            };
-        }
-
+        // Clicks and keys inside the result are handled by page-level listeners (onResultClick / onResultKey), not by handlers
+        // attached to these elements: another plugin registering its tab makes MeshCentral rebuild this page's HTML.
+        ph.reattach();
         if (ph.forCurrentNode(msg)) ph.fitResults();
     };
 
+
+    // The element that holds the result can be replaced by a copy that has lost its handlers and models: MeshCentral's
+    // registerPluginTab rebuilds the HTML of every tab page (innerHTML +=) whenever another plugin registers a tab after this one.
+    // bindRoot gives such a copy its device id and model back (the model is kept per device); reattach puts the kept page back.
+    obj.bindRoot = function (root) {
+        var ph = pluginHandler.itprofile;
+        if (!root) return;
+        var id = root._nodeid || (root.getAttribute ? root.getAttribute('data-nodeid') : null) || ((typeof currentNode !== 'undefined' && currentNode != null) ? currentNode._id : null);
+        if (id == null) return;
+        root._nodeid = id;
+        if (!root._itp && ph._profiles && ph._profiles[id]) root._itp = ph._profiles[id];
+    };
+
+    obj.reattach = function () {
+        try {
+            var ph = pluginHandler.itprofile;
+            if (typeof currentNode === 'undefined' || currentNode == null || !ph._roots) return;
+            var kept = ph._roots[currentNode._id], page = document.getElementById('pluginItProfile'), live = document.getElementById('itprofRoot');
+            if (!kept || !page || live === kept) return;
+            page.innerHTML = '';
+            page.appendChild(kept);
+            ph.applyPermissions(); ph.fitResults();
+            var sm = kept.querySelector('#itprofSummary');
+            if (sm && kept._scroll) sm.scrollTop = kept._scroll;
+        } catch (e) { }
+    };
+
+    obj.onResultClick = function (event) {
+        var target = event ? (event.target || event.srcElement) : null;
+        if (!target || !target.closest || !target.closest('#itprofSummary')) return;
+        var ph2 = pluginHandler.itprofile;
+
+        // edit / save / cancel buttons in the section headers
+        var editBtn = target.closest('button[data-act]');
+        if (editBtn) {
+            if (event.preventDefault) event.preventDefault();
+            var holder = document.getElementById('itprofRoot');
+            ph2.bindRoot(holder);
+            var why = function (text) { var st = document.getElementById('itprofStatus'); if (st) { st.style.color = '#d9534f'; st.textContent = text; setTimeout(function () { if (st.textContent === text) { st.style.color = ''; st.textContent = ''; } }, 8000); } };
+            if (!ph2.elCan('deviceTab') || !ph2.elCan('runScan')) { why('Editing is not available: the server has not confirmed your permission for this device yet. Wait a few seconds and try again.'); return; }
+            if (!holder || !holder._itp) { why('Editing is not available: there is no scan result in this tab. Scan the device again.'); return; }
+            var section = editBtn.getAttribute('data-sec'), act = editBtn.getAttribute('data-act');
+            if (section !== 'sys' && section !== 'sw') return;
+            if (act === 'edit') { holder._itp.editing[section] = true; ph2.renderEditable(holder, section, true); }
+            else if (act === 'save' || act === 'cancel') { ph2.commitEdit(holder, section, act === 'save'); }
+            return;
+        }
+
+        // a hardware specification: click it to edit it in place
+        var specCell = target.closest('.itprofEditableSpec');
+        if (!specCell) return;
+
+        var oldValue = '';                                   // the cell's own text, without a "(modified)" mark
+        for (var node = specCell.firstChild; node; node = node.nextSibling) { if (node.nodeType === 3) oldValue += node.nodeValue; }
+        var orig = specCell.getAttribute('data-orig');       // what the scan reported
+        var editor = document.createElement(oldValue.length > 80 ? 'textarea' : 'input');
+        editor.type = 'text';
+        editor.value = oldValue;
+        editor.style.width = '100%';
+        editor.style.boxSizing = 'border-box';
+        if (editor.tagName.toLowerCase() === 'textarea') {
+            editor.rows = 3;
+        }
+
+        var saved = false;                                   // replacing the editor makes it lose focus, which must not save a second time
+        function saveSpecification() {
+            if (saved || !editor.parentNode) return;
+            saved = true;
+            var changed = (orig !== null && editor.value !== orig);
+            var replacement = document.createElement('span');
+            replacement.className = 'itprofEditableSpec';
+            replacement.tabIndex = 0;
+            if (orig !== null) replacement.setAttribute('data-orig', orig);
+            replacement.title = changed ? ('Edited. Scanned value: ' + (orig || 'none')) : 'Click to edit';
+            replacement.style.display = 'block';
+            replacement.style.minHeight = '16px';
+            replacement.style.cursor = 'text';
+            replacement.appendChild(document.createTextNode(editor.value));
+            if (changed) {
+                var mark = document.createElement('span');
+                mark.className = 'itprofMod';
+                mark.style.cssText = 'font-size:11px; color:#c77700; white-space:nowrap; margin-left:4px;';
+                mark.appendChild(document.createTextNode('(modified)'));
+                replacement.appendChild(mark);
+            }
+            editor.parentNode.replaceChild(replacement, editor);
+        }
+
+        editor.onblur = saveSpecification;
+        editor.onkeydown = function (keyEvent) {
+            keyEvent = keyEvent || window.event;
+            if (keyEvent.keyCode === 13 && editor.tagName.toLowerCase() !== 'textarea') {
+                if (keyEvent.preventDefault) keyEvent.preventDefault();
+                saveSpecification();
+            } else if (keyEvent.keyCode === 27) {
+                editor.value = oldValue;
+                saveSpecification();
+            }
+        };
+
+        specCell.parentNode.replaceChild(editor, specCell);
+        editor.focus();
+        if (editor.select) editor.select();
+    };
+
+    // Enter saves and Escape cancels while a section header's editor is open; Enter never breaks a storage serial in two
+    obj.onResultKey = function (event) {
+        var t = event ? event.target : null, ph2 = pluginHandler.itprofile;
+        if (!t || !t.closest || !t.closest('#itprofSummary')) return;
+        if (t.tagName === 'TEXTAREA' && t.getAttribute && t.getAttribute('data-nl') === '0' && event.key === 'Enter') { if (event.preventDefault) event.preventDefault(); return; }
+        if (!(event.key === 'Enter' || event.key === 'Escape')) return;
+        var body = t.closest('[data-body]');
+        var holder = document.getElementById('itprofRoot');
+        ph2.bindRoot(holder);
+        if (!body || !holder || !holder._itp || t.tagName !== 'INPUT' || t.type === 'checkbox') return;
+        var section = body.getAttribute('data-body');
+        if (!holder._itp.editing[section] || !ph2.elCan('runScan')) return;
+        if (event.preventDefault) event.preventDefault();
+        ph2.commitEdit(holder, section, event.key === 'Enter');
+    };
 
     obj.buildPrintable = function (root) {
         var ph = pluginHandler.itprofile, esc = ph.esc;
@@ -564,11 +692,15 @@ module.exports.itprofile = function (parent) {
         for (i = buttons.length - 1; i >= 0; i--) {
             if (buttons[i].parentNode) buttons[i].parentNode.removeChild(buttons[i]);
         }
+        var timing = printedSummary.querySelectorAll('.itprofTimings');
+        for (i = timing.length - 1; i >= 0; i--) {
+            if (timing[i].parentNode) timing[i].parentNode.removeChild(timing[i]);
+        }
         var details = printedSummary.querySelectorAll('details');
         for (i = 0; i < details.length; i++) details[i].open = true;
 
         var titleName = (m && m.d && m.d.computerName) ? m.d.computerName : 'Device';
-        var printHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>IT Inventory Profile - ' + esc(titleName) + '</title>'
+        var printHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'"><title>IT Inventory Profile - ' + esc(titleName) + '</title>'
             + '<style>@page{margin:12mm;}body{font-family:Arial,sans-serif;font-size:12px;margin:0;}table{width:100%;border-collapse:collapse;margin-bottom:16px;}'
             + 'td,th{border:1px solid #333;padding:4px 6px;text-align:left;vertical-align:top;}h1{font-size:18px;}h2{font-size:14px;margin-top:20px;}'
             + 'details>div{display:block !important;max-height:none !important;overflow:visible !important;}</style></head><body>'
@@ -649,7 +781,9 @@ module.exports.itprofile = function (parent) {
 
     obj.esc = function (s) {
         if (s == null) return '';
-        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        var t;
+        try { t = String(s); } catch (e) { return ''; }
+        return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     };
 
     obj.forCurrentNode = function (msg) {                     // true when a server message is about the device on screen
@@ -732,6 +866,12 @@ module.exports.itprofile = function (parent) {
         if (!el || typeof window == 'undefined') return;
         var top = el.getBoundingClientRect().top, room = Math.floor(window.innerHeight - top - 12);
         el.style.maxHeight = Math.max(room, 240) + 'px';
+        // storage serial boxes grow to show everything they hold (they cannot be measured while the tab is hidden: then skip)
+        var boxes = el.querySelectorAll('textarea[data-nl]');
+        for (var b = 0; b < boxes.length; b++) {
+            boxes[b].style.height = 'auto';
+            if (boxes[b].scrollHeight > 0) boxes[b].style.height = (boxes[b].scrollHeight + (boxes[b].offsetHeight - boxes[b].clientHeight)) + 'px';
+        }
     };
 
     // Draws a section's header buttons and body. Sections: 'sys' (System Information), 'sw' (Software checklist).
@@ -754,6 +894,8 @@ module.exports.itprofile = function (parent) {
         };
         btns.innerHTML = editing ? (button('save', 'Save changes') + button('cancel', 'Cancel')) : button('edit', 'Edit');
 
+        // Marks a value somebody changed by hand. It is real text, so it is also printed with the form.
+        var MOD = ' <span class="itprofMod" style="font-size:11px; color:#c77700; white-space:nowrap;">(modified)</span>';
         var h, i, r;
         if (sec === 'sys') {
             h = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px 16px;">';
@@ -762,7 +904,7 @@ module.exports.itprofile = function (parent) {
                 h += '<div><b>' + esc(r.k) + ':</b> ' + (editing
                     ? '<input type="text" data-i="' + i + '" value="' + esc(r.v) + '" style="width:58%; font-size:12px; padding:1px 4px; box-sizing:border-box;">'
                     : (r.v ? ('<span' + (r.v !== r.o ? (' title="' + (r.o ? ('Edited. Scanned value: ' + esc(r.o)) : 'Edited. No value was scanned.') + '" style="border-bottom:1px dotted;"') : '') + '>' + esc(r.v) + '</span>')
-                           : '<i style="opacity:0.6;">Not available</i>')) + '</div>';
+                           : '<i style="opacity:0.6;">Not available</i>') + (r.v !== r.o ? MOD : '')) + '</div>';
             }
         } else {
             h = '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:2px 12px;">';
@@ -770,7 +912,7 @@ module.exports.itprofile = function (parent) {
                 r = m.sw[i];
                 h += '<div><input type="checkbox" data-i="' + i + '" ' + (r.on ? 'checked ' : '') + (editing ? '' : 'disabled ') + '> ' + esc(r.name)
                     + (editing ? (' <input type="text" data-v="' + i + '" value="' + esc(r.v) + '" placeholder="version / note" style="width:42%; font-size:12px; padding:1px 4px; box-sizing:border-box;">')
-                               : ((r.on && r.v) ? (' <span style="opacity:0.6;">(' + esc(r.v) + ')</span>') : '')) + '</div>';
+                               : (((r.on && r.v) ? (' <span style="opacity:0.6;">(' + esc(r.v) + ')</span>') : '') + ((r.on !== r.oOn || (r.on && r.v !== r.oV)) ? MOD : ''))) + '</div>';
             }
         }
         body.innerHTML = h + '</div>';
@@ -849,6 +991,8 @@ module.exports.itprofile = function (parent) {
     };
     obj.REQUEST_TTL = 3 * 60 * 1000;               // a scan must answer within 3 minutes
     obj.MAX_RESULT_CHARS = 2 * 1024 * 1024;        // an agent result larger than this is discarded
+    obj.MAX_ACTIVE_PER_USER = 10;                  // scans in flight at once for one user (across all devices)
+    obj.MIN_SCAN_GAP = 2000;                       // ms between scan requests from one session for one device
     obj._pending = Object.create(null);            // reqid  -> { sid, uid, nodeid, t }   one entry per scan in flight
     obj._busy = Object.create(null);               // nodeid -> reqid                     one scan per device at a time
     obj._logged = Object.create(null);
@@ -1001,6 +1145,9 @@ module.exports.itprofile = function (parent) {
                 obj.sendError(ws, nodeid, 'A scan is already running on this device (started ' + since + ' s ago). Wait for it to finish; if the device does not answer it is released after ' + Math.round(obj.REQUEST_TTL / 60000) + ' minutes.', true);
                 return;
             }
+            var mine = 0;
+            Object.keys(obj._pending).forEach(function (k) { if (obj._pending[k].uid === user._id) mine++; });
+            if (mine >= obj.MAX_ACTIVE_PER_USER) { obj.sendError(ws, nodeid, 'Too many scans are running for your account (' + obj.MAX_ACTIVE_PER_USER + '). Wait for one to finish.'); return; }
             var reqid = crypto.randomBytes(16).toString('hex');
             obj._pending[reqid] = { sid: sid, uid: user._id, nodeid: nodeid, t: Date.now(), agent: agent, timer: null };
             obj._busy[nodeid] = reqid;
@@ -1017,6 +1164,78 @@ module.exports.itprofile = function (parent) {
         });
     };
 
+    // Everything an agent sends is untrusted: a compromised endpoint can send anything. The browser only ever receives
+    // the copy rebuilt here: known fields only, fixed types, bounded sizes, control characters removed. Unknown fields,
+    // wrong types and oversized lists are dropped, so the tab never meets a value it did not expect.
+    obj.cleanInventory = function (raw) {
+        var SECTIONS = ['system', 'memory', 'storage', 'devices', 'printers', 'monitors', 'peripherals', 'network', 'accounts', 'software', 'restore', 'productKey'];
+        var STATES = ['ok', 'partial', 'failed', 'timeout'];
+        function isObj(v) { return v != null && typeof v == 'object' && !Array.isArray(v); }
+        function str(v, max) {
+            if (typeof v == 'number' && isFinite(v)) v = String(v);
+            if (typeof v != 'string') return null;
+            return v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u2028\u2029]/g, '').substring(0, max || 256);
+        }
+        function num(v) { return (typeof v == 'number' && isFinite(v)) ? v : null; }
+        function s(max) { return function (v) { return str(v, max); }; }
+        function arr(v, max, f) {
+            if (v == null) return [];
+            var a = Array.isArray(v) ? v : [v], out = [];
+            for (var i = 0; i < a.length && out.length < max; i++) { var x = f(a[i]); if (x != null) out.push(x); }
+            return out;
+        }
+        function rec(spec, required) {                        // an empty record (nothing usable in it) is not a record: drop it
+            return function (v) {
+                if (!isObj(v)) return null;
+                var o = {}, any = false;
+                Object.keys(spec).forEach(function (k) { o[k] = spec[k](v[k]); if (o[k] != null) any = true; });
+                if (required) return (o[required] == null) ? null : o;     // software and accounts need a name to be worth listing
+                return any ? o : null;                                      // a disk with no model but a serial is kept
+            };
+        }
+        if (!isObj(raw)) return null;
+        if (typeof raw.error == 'string') return { error: str(raw.error, 500) };
+        var o = {
+            builtType: str(raw.builtType, 64), manufacturer: str(raw.manufacturer, 128), model: str(raw.model, 128),
+            serialNumber: str(raw.serialNumber, 128), biosVersion: str(raw.biosVersion, 128),
+            motherboard: rec({ manufacturer: s(128), product: s(128), serialNumber: s(128) })(raw.motherboard),
+            cpu: rec({ name: s(256), manufacturer: s(128), cores: num, logicalProcessors: num })(raw.cpu),
+            memoryTotalGB: num(raw.memoryTotalGB),
+            memoryModules: arr(raw.memoryModules, 64, rec({ capacityGB: num, speedMHz: num, manufacturer: s(128), partNumber: s(128), serialNumber: s(128), bankLabel: s(128), deviceLocator: s(128), tag: s(128), formFactor: s(16) })),
+            storage: arr(raw.storage, 64, rec({ model: s(256), sizeGB: num, serialNumber: s(128), adapterSerialNumber: s(128), mediaType: s(64), busType: s(64), healthStatus: s(64) })),
+            video: arr(raw.video, 16, rec({ name: s(256), vramGB: num })),
+            optical: arr(raw.optical, 16, s(256)),
+            keyboard: str(raw.keyboard, 512), pointingDevice: str(raw.pointingDevice, 512),
+            monitors: arr(raw.monitors, 32, rec({ manufacturer: s(64), model: s(128), serialNumber: s(128) })),
+            printers: arr(raw.printers, 100, s(256)),
+            externalDrives: arr(raw.externalDrives, 64, rec({ model: s(256), sizeGB: num, serialNumber: s(128), adapterSerialNumber: s(128) })),
+            webcam: arr(raw.webcam, 16, s(256)), audioDevices: arr(raw.audioDevices, 32, s(256)),
+            builtCategory: str(raw.builtCategory, 32), processorType: str(raw.processorType, 32), operatingSystem: str(raw.operatingSystem, 256),
+            osVersion: str(raw.osVersion, 64), productKey: str(raw.productKey, 128), systemType: str(raw.systemType, 64),
+            ipv4Address: str(raw.ipv4Address, 64), subnetMask: str(raw.subnetMask, 64), defaultGateway: str(raw.defaultGateway, 64), preferredDNS: str(raw.preferredDNS, 256),
+            connectionType: str(raw.connectionType, 64), computerName: str(raw.computerName, 128), loginName: str(raw.loginName, 256),
+            localUsers: arr(raw.localUsers, 200, rec({ name: s(128), isAdmin: function (v) { return v === true; } }, 'name')),
+            usbStorage: str(raw.usbStorage, 32), windowsImageDate: str(raw.windowsImageDate, 64), restorePointDate: str(raw.restorePointDate, 64),
+            installedSoftwareChecklist: {},
+            installedSoftwareAll: arr(raw.installedSoftwareAll, 3000, rec({ name: s(256), version: s(128) }, 'name')),
+            collectedAt: str(raw.collectedAt, 64),
+            scanStatus: {}, scanTimings: {}, scanDurationMs: num(raw.scanDurationMs),
+            scanWarnings: arr(raw.scanWarnings, 50, s(300))
+        };
+        // The checklist keeps three states apart: not installed (null), installed without a version ("") and installed with one.
+        if (isObj(raw.installedSoftwareChecklist)) {
+            Object.keys(raw.installedSoftwareChecklist).slice(0, 100).forEach(function (k) {
+                if (k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+                var v = raw.installedSoftwareChecklist[k];
+                o.installedSoftwareChecklist[str(k, 128)] = (v === null || v === undefined) ? null : str(v, 128);
+            });
+        }
+        if (isObj(raw.scanStatus)) SECTIONS.forEach(function (k) { if (STATES.indexOf(raw.scanStatus[k]) >= 0) o.scanStatus[k] = raw.scanStatus[k]; });
+        if (isObj(raw.scanTimings)) SECTIONS.forEach(function (k) { var t = num(raw.scanTimings[k]); if (t != null) o.scanTimings[k] = t; });
+        if (Array.isArray(raw.installedSoftwareAll) && raw.installedSoftwareAll.length > 3000) o.scanWarnings.push('software: the list was cut to the first 3000 entries');
+        return o;
+    };
+
     // Agent results are delivered only to the session that asked, only once, only from the device that was asked,
     // and only while that user still holds the permissions.
     obj.fromAgent = function (command, agent) {
@@ -1030,11 +1249,14 @@ module.exports.itprofile = function (parent) {
         if ((Date.now() - e.t) > obj.REQUEST_TTL) return;
 
         var response = { action: 'plugin', plugin: 'itprofile', nodeid: e.nodeid };
-        if (kind === 'inventoryData' && command.success === true && command.data != null && typeof command.data == 'object') {
-            response.method = 'loadInventoryData'; response.data = command.data;
+        var clean = null;
+        if (kind === 'inventoryData' && command.success === true && command.data != null && typeof command.data == 'object') clean = obj.cleanInventory(command.data);
+        if (clean != null && clean.error == null) {
+            response.method = 'loadInventoryData'; response.data = clean;
         } else {
             response.method = 'loadInventoryError';
-            response.message = (typeof command.message == 'string') ? command.message.substring(0, 2000) : 'The agent did not return inventory data.';
+            var said = (clean != null) ? clean.error : command.message;
+            response.message = (typeof said == 'string' && said.length > 0) ? said.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').substring(0, 2000) : 'The agent did not return inventory data.';
         }
         var text = JSON.stringify(response);
         if (text.length > obj.MAX_RESULT_CHARS) {
@@ -1053,6 +1275,10 @@ module.exports.itprofile = function (parent) {
     obj.fromBrowser = function (command, session) {
         var nodeid = command.nodeid, ws = session.ws, user = session.user;
         if (!obj.validNodeId(nodeid)) return;
+        // One session cannot make the server do unlimited permission look-ups, whichever devices it asks about.
+        var t0 = Date.now(), win = ws._itprofileWindow;
+        if (win == null || (t0 - win.t) > 10000) { win = ws._itprofileWindow = { t: t0, n: 0 }; }
+        if (++win.n > 60) { obj.log('flood|' + user._id, 'a session of ' + user._id + ' is sending requests too fast; they are ignored for now'); return; }
         if (command.pluginaction === 'checkAccess') {
             var now = Date.now(), prev = ws._itprofileCheck;
             if (prev != null && prev.nodeid === nodeid && (now - prev.t) < 2000) return;   // throttle: same session, same device
@@ -1060,7 +1286,13 @@ module.exports.itprofile = function (parent) {
             obj.authorize(user, nodeid).then(function (r) { obj.sendAccess(ws, nodeid, r.allowed); });
             return;
         }
-        if (command.pluginaction === 'getInventory') { obj.startScan(user, ws, nodeid); return; }
+        if (command.pluginaction === 'getInventory') {
+            var last = ws._itprofileScan;
+            if (last != null && last.nodeid === nodeid && (Date.now() - last.t) < obj.MIN_SCAN_GAP) { obj.sendError(ws, nodeid, 'Scan requests are coming too fast. Wait a moment and try again.'); return; }
+            ws._itprofileScan = { nodeid: nodeid, t: Date.now() };
+            obj.startScan(user, ws, nodeid);
+            return;
+        }
         if (command.pluginaction === 'inventoryData' || command.pluginaction === 'inventoryError') {
             obj.log('spoof|' + user._id, 'ignored an agent-only message sent by a browser session of ' + user._id);
         }
