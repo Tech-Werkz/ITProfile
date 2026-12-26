@@ -1,3 +1,56 @@
+## 1.4.1
+
+Security hardening from an adversarial review of 1.4.0: hostile messages from browsers and from compromised endpoints, query injection, stored script injection, crash and exhaustion attempts, and a dependency audit. No way to take over the server was found; the items below were.
+
+### Security
+
+- **File paths could reach the browser (Low, information disclosure).** When the database could not start, a user with `saveRecord` saw the raw error, which can contain a server file path (for example `EACCES ... open '/srv/meshcentral-data/plugin-itprofile.key'`). They now see a generic message; the detail stays in the MeshCentral console.
+- **Memory exhaustion by a large database (Medium on a large fleet).** NeDB keeps every document in memory and every saved form embedded a full copy of its scan. For a realistic 22 KB scan that is about 350 MB for 500 devices and 3.5 GB for 5000 (estimates from the document sizes, not measured on a live server). Scans are now stored compressed (about 8 times smaller: about 20 MB and 200 MB for the same fleets). Databases written by 1.4.0 stay readable and are converted as profiles are written again. A stored scan that would expand beyond 8 MB is refused when read, and the in-memory copy of the last scan is limited to 40 devices.
+- **Disk growth by a user with `saveRecord` (Low).** Saves and deletions are now limited to 120 per user per hour whatever the number of sessions (on top of one per second per session), and the file is compacted every hour instead of every day.
+- **A control character could smuggle a forbidden name past the software-checklist filter (Low).** `__pro<NUL>to__` became `__proto__` after the check, which replaced the prototype of that one object. The check now runs on the cleaned name.
+- **Every asynchronous request now ends in a handler (defence in depth).** A promise rejection that nobody handles can stop the whole MeshCentral process, and this plugin runs inside it. No real way to trigger one was found (the permission lookup already fails closed), but a future change could have introduced one; each request is now guarded and a failure is logged once a minute and dropped.
+
+### Checked, no flaw found (tests added)
+
+- 5000 random hostile messages from browser and agent sessions, with and without the database: no exception, no unhandled rejection, no prototype pollution, no log line with control characters.
+- Query injection: with `{ "$ne": null }`, `$where`, `$regex`, path and prototype strings in every field, no database query ever received an operator or a non-string value, and only the one valid device id ever reached the database. A compromised endpoint cannot cause any database operation or any scan.
+- Stored script injection: a saved form full of markup, opened by another technician, creates no elements and runs nothing.
+- Pathological input (5 MB strings, repeated patterns): handled in bounded time.
+- Source checks: no `eval`, `new Function`, process execution or weak randomness; the only `require` calls are fixed built-ins and the fixed NeDB package names; authenticated encryption only.
+- Dependencies: `@seald-io/nedb` 4.1.2 (the version MeshCentral itself pins) and its dependencies have no known advisories. The test tooling's jsdom is updated to 31.3 (the older one carried a parse5 advisory; it never runs on a server).
+
+### Not covered
+
+- Per-line encryption detects a changed line but not a removed, reordered or replayed one: someone who can write the file (but does not have the key) could roll back or delete profiles. That needs write access to the server's disk.
+- On Windows the key file's `600` permission is not applied; protect MeshCentral's data folder with NTFS permissions, or keep the key in `ITPROFILE_DB_KEY`.
+- MeshCentral administrators pass every permission check, as everywhere in MeshCentral.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5). The tab shows `v1.4.1`.
+
+## 1.4.0
+
+### Added
+
+- **Saved profiles in a database.** The plugin can now keep profiles of a device in its own NeDB file (`plugin-itprofile.db`) in MeshCentral's data folder, **encrypted at rest** (AES-256-GCM on every line of the file: records, indexes and deletions, so even device ids are not readable). New buttons beside Print / Export Form: **Save** stores the whole form (record details, edited values, property numbers, dates, costs, sign-offs), **Saved profiles** opens an earlier version, **Delete saved** (two clicks) removes a device's saved profiles. A device that has saved profiles opens on its newest saved form, with its `(modified)` marks, and says which saved profile it is showing.
+- **Every completed scan is stored too** (the newest 3 per device), as the server delivered it. Saved forms keep the newest 10 per device. Both counts, automatic storing of scans and storing of the product key can be set in `plugin-itprofile.json`; `ITPROFILE_DB=off` or `"database": false` turns the database off completely.
+- **New permission `saveRecord`** ("IT Profile: Save, open and delete saved profiles"). It also needs `deviceTab` and `runScan`, and it is **denied by default**: after updating, nobody can read or change saved profiles until an administrator grants it. Scans are stored for everyone who scans, but only users with `saveRecord` can read them.
+- **Key handling.** The key is read from `ITPROFILE_DB_KEY` (64 hexadecimal characters) or from `plugin-itprofile.key`, which is created on the first start with a random key readable only by its owner and never overwritten. **Back up the key with the database; without it the data cannot be read.**
+- Tests: `tests/database.test.js` (real NeDB: encryption at rest and decryption with the documented format, wrong key, missing key file, bad environment key, tampered line, authorization for each action, isolation between devices, validation, retention, options, failure isolation, restart) and `tests/stack.browser.test.js` (server code, a real database file and a real Chrome together).
+
+### Security notes
+
+- **Fails closed.** A database file that cannot be opened (wrong key, a changed or damaged line, key file missing) is never modified or recreated: storage stays off, the console says why, and scanning is unaffected. A database problem never stops a scan from being delivered.
+- The browser never supplies scan data to be stored. A save sends only the form; the server attaches the scan it delivered itself (the stored scan of that device, or the last one in memory), and a profile can only be opened on the device it belongs to. Ids are validated as plain strings (no query operators reach the database), every field of a form is cut to a limit, positions are kept, and a form over 200 KB is refused.
+- A saved form holds only what was added or changed, never a copy of unchanged scan data, so the product key is not copied into forms.
+- Saving and deleting are limited to one per second per session, and every database request counts against the existing limit of 60 plugin requests per 10 seconds.
+- NeDB is MeshCentral's own dependency; no new package is needed. NeDB's daily compaction timer no longer keeps MeshCentral from shutting down.
+
+### Changed
+
+- The README said that nothing is ever stored; it now describes the database, the key, backups and recovery.
+
+Update `itprofile.js` (the agent-side file did not change), restart MeshCentral, and hard-refresh the browser (Ctrl+F5). The tab shows `v1.4.0`. To use the database, grant `saveRecord` to the people who should have it and **back up `plugin-itprofile.key`** (created on the first start).
+
 ## 1.3.3
 
 ### Fixed

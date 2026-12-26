@@ -1,6 +1,7 @@
 "use strict";
 
 var crypto = require('crypto');
+var zlib = require('zlib');
 
 module.exports.itprofile = function (parent) {
     var obj = {};
@@ -11,10 +12,12 @@ module.exports.itprofile = function (parent) {
     // self-contained: no closure variables, only pluginHandler.itprofile.* and browser globals.
     obj.exports = ['onDeviceRefreshEnd', 'loadInventoryData', 'loadInventoryError', 'buildPrintable',
         'esc', 'forCurrentNode', 'elCan', 'requestAccess', 'removeTab', 'onAccess', 'applyPermissions',
-        'fitResults', 'renderEditable', 'commitEdit', 'setScanning', 'onResultClick', 'onResultKey', 'bindRoot', 'reattach'];
+        'fitResults', 'renderEditable', 'commitEdit', 'setScanning', 'onResultClick', 'onResultKey', 'bindRoot', 'reattach',
+        'requestProfiles', 'onProfiles', 'onToolbarClick', 'onSavedChange', 'collectForm', 'applyForm', 'setSpecText', 'syncDb'];
 
     obj.server_startup = function () {
         obj._permsRegistered = obj.registerPermissions();
+        obj.initStore();
         console.log('IT Profile plugin loaded on server. ' + (obj._permsRegistered
             ? 'Plugin permissions registered (default: denied).'
             : 'No working plugin permission API: only full administrators can use it.'));
@@ -53,6 +56,8 @@ module.exports.itprofile = function (parent) {
             document._itprofileEditHandler = true;
             document.addEventListener('click', function (event) { try { pluginHandler.itprofile.onResultClick(event); } catch (e) { } }, false);
             document.addEventListener('keydown', function (event) { try { pluginHandler.itprofile.onResultKey(event); } catch (e) { } }, false);
+            document.addEventListener('click', function (event) { try { pluginHandler.itprofile.onToolbarClick(event); } catch (e) { } }, false);
+            document.addEventListener('change', function (event) { try { pluginHandler.itprofile.onSavedChange(event); } catch (e) { } }, false);
         }
 
         var fresh = !document.getElementById('pluginItProfile');
@@ -87,9 +92,12 @@ module.exports.itprofile = function (parent) {
         var html = ''
             + '<div style="padding:6px 10px;" id="itprofRoot" data-nodeid="' + pluginHandler.itprofile.esc(currentNode._id) + '">'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-bottom:6px;">'
-            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.3.3</span></span>'
+            + '    <span style="font-size:15px; font-weight:bold;">IT Inventory Profile <span id="itprofVersion" title="Version of the plugin script this page is running" style="font-size:10px; font-weight:normal; opacity:0.5;">v1.4.1</span></span>'
             + '    <button id="itprofRefreshBtn" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">Scan Device</button>'
             + '    <button id="itprofPrintBtn" type="button" class="btn btn-default" style="padding:2px 10px; font-size:12px;" disabled>Print / Export Form</button>'
+            + '    <button id="itprofSaveBtn" type="button" class="btn btn-default" style="padding:2px 10px; font-size:12px; display:none;" disabled title="Save this profile (scan result, edits and record details) to the database">Save</button>'
+            + '    <select id="itprofSavedSel" style="display:none; font-size:12px; max-width:230px; padding:1px 2px;" title="Open a saved profile of this device"></select>'
+            + '    <button id="itprofDelBtn" type="button" class="btn btn-default" style="padding:2px 8px; font-size:12px; display:none;" title="Delete every saved profile of this device from the database">Delete saved</button>'
             + '    <span id="itprofStatus" style="flex:1; min-width:140px; font-size:12px; opacity:0.7;">Ready.</span>'
             + '  </div>'
             + '  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; margin-bottom:6px; font-size:12px; background: rgba(128,128,128,0.1); padding:4px 8px; border-radius:4px; border:1px solid rgba(128,128,128,0.2);">'
@@ -483,7 +491,7 @@ module.exports.itprofile = function (parent) {
 
         // The data and the edits live on the tab's root element, which is kept across MeshCentral's tab-bar rebuilds.
         if (rootEl) {
-            rootEl._itp = { d: d, sys: sysModel, sw: swModel, editing: { sys: false, sw: false } };
+            rootEl._itp = { d: d, sys: sysModel, sw: swModel, editing: { sys: false, sw: false }, baseId: (typeof msg.baseId === 'string' ? msg.baseId : null) };
             // MeshCentral may reattach a tab root between the scan response and a later button click.
             // Keep the same model per device as a fallback; it is removed whenever scan permission is removed.
             ph._profiles = ph._profiles || {};
@@ -497,6 +505,14 @@ module.exports.itprofile = function (parent) {
         var pBtn = rootEl.querySelector('#itprofPrintBtn');
         if (pBtn) pBtn.disabled = !ph.elCan('deviceTab', rootEl._nodeid) || !ph.elCan('runScan', rootEl._nodeid);
 
+        // A profile opened from the database: put its saved edits, record details and sign-offs back on the form.
+        if (msg.form != null && typeof msg.form === 'object') ph.applyForm(rootEl, msg.form);
+        if (msg.saved != null && typeof msg.saved === 'object' && statusEl) {
+            statusEl.style.color = '';
+            statusEl.textContent = 'Saved profile from ' + new Date(msg.saved.at).toLocaleString() + ' by ' + String(msg.saved.by || '?') + (msg.saved.kind === 'form' ? ' (with its edits).' : ' (scan only).') + ' Scan Device to collect fresh data.';
+        }
+
+        ph.syncDb();                                                   // Save can be pressed now that there is a result
         // Clicks and keys inside the result are handled by page-level listeners (onResultClick / onResultKey), not by handlers
         // attached to these elements: another plugin registering its tab makes MeshCentral rebuild this page's HTML.
         ph.reattach();
@@ -571,23 +587,14 @@ module.exports.itprofile = function (parent) {
         function saveSpecification() {
             if (saved || !editor.parentNode) return;
             saved = true;
-            var changed = (orig !== null && editor.value !== orig);
             var replacement = document.createElement('span');
             replacement.className = 'itprofEditableSpec';
             replacement.tabIndex = 0;
             if (orig !== null) replacement.setAttribute('data-orig', orig);
-            replacement.title = changed ? ('Edited. Scanned value: ' + (orig || 'none')) : 'Click to edit';
             replacement.style.display = 'block';
             replacement.style.minHeight = '16px';
             replacement.style.cursor = 'text';
-            replacement.appendChild(document.createTextNode(editor.value));
-            if (changed) {
-                var mark = document.createElement('span');
-                mark.className = 'itprofMod';
-                mark.style.cssText = 'font-size:11px; color:#c77700; white-space:nowrap; margin-left:4px;';
-                mark.appendChild(document.createTextNode('(modified)'));
-                replacement.appendChild(mark);
-            }
+            ph2.setSpecText(replacement, editor.value);
             editor.parentNode.replaceChild(replacement, editor);
         }
 
@@ -622,6 +629,155 @@ module.exports.itprofile = function (parent) {
         if (!holder._itp.editing[section] || !ph2.elCan('runScan')) return;
         if (event.preventDefault) event.preventDefault();
         ph2.commitEdit(holder, section, event.key === 'Enter');
+    };
+
+    // Writes the text of a hardware specification cell and, when it differs from what the scan reported, the "(modified)" mark.
+    obj.setSpecText = function (cell, value) {
+        var orig = cell.getAttribute('data-orig'), changed = (orig !== null && value !== orig);
+        while (cell.firstChild) cell.removeChild(cell.firstChild);
+        cell.appendChild(document.createTextNode(value));
+        cell.title = changed ? ('Edited. Scanned value: ' + (orig || 'none')) : 'Click to edit';
+        if (changed) {
+            var mark = document.createElement('span');
+            mark.className = 'itprofMod';
+            mark.style.cssText = 'font-size:11px; color:#c77700; white-space:nowrap; margin-left:4px;';
+            mark.appendChild(document.createTextNode('(modified)'));
+            cell.appendChild(mark);
+        }
+    };
+
+    // ---- the database: what is sent when a profile is saved, and how a saved one is put back ----
+    // The form is everything a technician adds to or changes in the scan: record details, edited specifications, changed system values and
+    // software ticks, property numbers, dates, costs and sign-offs. The scan result itself is never sent: the server keeps its own copy.
+    obj.collectForm = function (root) {
+        var ph = pluginHandler.itprofile;
+        ph.bindRoot(root);
+        var m = root ? root._itp : null;
+        if (!m) return null;
+        ['sys', 'sw'].forEach(function (sec) { if (m.editing && m.editing[sec]) ph.commitEdit(root, sec, true); });   // an open editor counts
+        function val(id) { var el = root.querySelector('#' + id); return el ? String(el.value) : ''; }
+        function own(cell) { var t = ''; for (var n = cell.firstChild; n; n = n.nextSibling) { if (n.nodeType === 3) t += n.nodeValue; } return t; }
+        var rows = [], trs = root.querySelectorAll('#itprofSummary table tbody tr');
+        for (var i = 0; i < trs.length; i++) {
+            var td = trs[i].children, spec = td[1] ? td[1].querySelector('.itprofEditableSpec') : null, specIn = (td[1] && !spec) ? td[1].querySelector('input') : null;
+            var f2 = td[2] ? td[2].querySelector('input, textarea') : null, f3 = td[3] ? td[3].querySelector('input') : null, f4 = td[4] ? td[4].querySelector('input') : null;
+            var specNow = spec ? own(spec) : null, specOrig = spec ? spec.getAttribute('data-orig') : null;
+            rows.push({ c: td[0] ? td[0].textContent : '', s: spec ? ((specOrig !== null && specNow !== specOrig) ? specNow : null) : (specIn ? String(specIn.value) : null), n: f2 ? String(f2.value) : '', d: f3 ? String(f3.value) : '', k: f4 ? String(f4.value) : '' });
+        }
+        return {
+            rec: { date: val('itprofDate'), controlNo: val('itprofControlNo'), user: val('itprofUserName'), dept: val('itprofDept') },
+            rows: rows,
+            // only what was changed by hand: a value left as scanned is null, so scan data (the product key among it) is not copied into the form
+            sys: m.sys.map(function (r) { return (r.v !== r.o) ? String(r.v == null ? '' : r.v) : null; }),
+            sw: m.sw.map(function (r) { return (r.on !== r.oOn || (r.on && r.v !== r.oV)) ? { on: !!r.on, v: String(r.v == null ? '' : r.v) } : null; }),
+            so: [val('itprofSignProfiled'), val('itprofSignAccepted'), val('itprofSignEvaluated')]
+        };
+    };
+
+    obj.applyForm = function (root, form) {
+        var ph = pluginHandler.itprofile;
+        ph.bindRoot(root);
+        if (!root || form == null || typeof form !== 'object') return;
+        function put(id, v) { var el = root.querySelector('#' + id); if (el && typeof v === 'string') el.value = v; }
+        var rc = form.rec || {};
+        if (typeof rc.date === 'string' && (rc.date === '' || /^\d{4}-\d{2}-\d{2}$/.test(rc.date))) put('itprofDate', rc.date);
+        put('itprofControlNo', rc.controlNo); put('itprofUserName', rc.user); put('itprofDept', rc.dept);
+        var so = Array.isArray(form.so) ? form.so : [];
+        put('itprofSignProfiled', so[0]); put('itprofSignAccepted', so[1]); put('itprofSignEvaluated', so[2]);
+        var trs = root.querySelectorAll('#itprofSummary table tbody tr'), rows = Array.isArray(form.rows) ? form.rows : [];
+        for (var i = 0; i < trs.length && i < rows.length; i++) {
+            var r = rows[i], td = trs[i].children;
+            if (r == null || typeof r !== 'object' || (typeof r.c === 'string' && td[0] && td[0].textContent !== r.c)) continue;       // not the same row: leave it
+            var spec = td[1] ? td[1].querySelector('.itprofEditableSpec') : null, specIn = (td[1] && !spec) ? td[1].querySelector('input') : null;
+            if (spec && typeof r.s === 'string') ph.setSpecText(spec, r.s); else if (specIn && typeof r.s === 'string') specIn.value = r.s;
+            var f2 = td[2] ? td[2].querySelector('input, textarea') : null, f3 = td[3] ? td[3].querySelector('input') : null, f4 = td[4] ? td[4].querySelector('input') : null;
+            if (f2 && typeof r.n === 'string') f2.value = r.n;
+            if (f3 && typeof r.d === 'string' && (r.d === '' || /^\d{4}-\d{2}-\d{2}$/.test(r.d))) f3.value = r.d;
+            if (f4 && typeof r.k === 'string') f4.value = r.k;
+        }
+        var m = root._itp;
+        if (m) {
+            if (Array.isArray(form.sys)) for (var a = 0; a < m.sys.length && a < form.sys.length; a++) { if (typeof form.sys[a] === 'string') m.sys[a].v = form.sys[a]; }
+            if (Array.isArray(form.sw)) for (var b = 0; b < m.sw.length && b < form.sw.length; b++) { var w = form.sw[b]; if (w && typeof w === 'object') { m.sw[b].on = (w.on === true); m.sw[b].v = (typeof w.v === 'string') ? w.v : ''; } }
+            ph.renderEditable(root, 'sys', false);
+            ph.renderEditable(root, 'sw', false);
+        }
+        ph.fitResults();
+    };
+
+    obj.requestProfiles = function (auto) {                  // ask which profiles of this device are saved
+        var ph = pluginHandler.itprofile;
+        if (typeof currentNode === 'undefined' || currentNode == null) return;
+        ph._store = ph._store || {};
+        var st = ph._store[currentNode._id] = ph._store[currentNode._id] || { enabled: false, items: [] };
+        var now = Date.now();
+        if (st.asked && (now - st.asked) < 2000) return;
+        st.asked = now;
+        meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'listProfiles', nodeid: currentNode._id, auto: auto === true });
+    };
+
+    obj.onProfiles = function (server, msg) {
+        var ph = pluginHandler.itprofile;
+        if (msg == null || typeof msg.nodeid !== 'string') return;
+        ph._store = ph._store || {};
+        var st = ph._store[msg.nodeid] = ph._store[msg.nodeid] || { enabled: false, items: [] };
+        st.enabled = (msg.enabled === true);
+        if (msg.ok === true && Array.isArray(msg.items)) st.items = msg.items.slice(0, 60);
+        var here = (typeof currentNode !== 'undefined' && currentNode != null && currentNode._id === msg.nodeid);
+        var statusEl = document.getElementById('itprofStatus'), root = ph._roots ? ph._roots[msg.nodeid] : null;
+        if (here && statusEl && typeof msg.message === 'string' && msg.message.length) {
+            statusEl.style.color = (msg.ok === false) ? '#d9534f' : '';
+            statusEl.textContent = msg.message;
+        }
+        if (msg.ok === true && typeof msg.savedId === 'string' && root && root._itp) root._itp.baseId = msg.savedId;      // later saves build on this one
+        if (here) ph.applyPermissions();
+        // First look at a device in this page: show its newest saved form (or scan) when nothing is on screen yet.
+        if (here && msg.auto === true && msg.ok === true && st.items.length > 0 && !(root && root._itp) && ph.elCan('saveRecord')) {
+            var pick = st.items[0];
+            for (var i = 0; i < st.items.length; i++) { if (st.items[i].kind === 'form') { pick = st.items[i]; break; } }
+            meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'loadProfile', nodeid: msg.nodeid, id: pick.id });
+        }
+    };
+
+    obj.onToolbarClick = function (event) {
+        var t = event ? (event.target || event.srcElement) : null;
+        if (!t || !t.closest) return;
+        var btn = t.closest('#itprofSaveBtn, #itprofDelBtn');
+        if (!btn) return;
+        var ph = pluginHandler.itprofile, holder = document.getElementById('itprofRoot'), st = document.getElementById('itprofStatus');
+        var say = function (text, bad) { if (st) { st.style.color = bad ? '#d9534f' : ''; st.textContent = text; } };
+        ph.bindRoot(holder);
+        if (!ph.elCan('saveRecord') || typeof currentNode === 'undefined' || currentNode == null) { say('Saving is not available: the server has not confirmed your permission yet.', true); return; }
+        var nodeid = currentNode._id;
+        if (btn.id === 'itprofSaveBtn') {
+            if (!holder || !holder._itp) { say('Nothing to save yet: scan the device first.', true); return; }
+            var form = ph.collectForm(holder);
+            if (form == null) { say('Nothing to save yet: scan the device first.', true); return; }
+            btn.disabled = true;
+            setTimeout(function () { try { pluginHandler.itprofile.applyPermissions(); } catch (e) { } }, 1500);
+            say('Saving...');
+            meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'saveProfile', nodeid: nodeid, baseId: holder._itp.baseId || null, form: form });
+        } else {                                                              // delete needs a second click within 5 seconds
+            if (btn.getAttribute('data-confirm') === '1') {
+                btn.removeAttribute('data-confirm'); btn.textContent = 'Delete saved';
+                say('Deleting...');
+                meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'deleteProfiles', nodeid: nodeid });
+            } else {
+                btn.setAttribute('data-confirm', '1'); btn.textContent = 'Click again to delete';
+                setTimeout(function () { var b = document.getElementById('itprofDelBtn'); if (b && b.getAttribute('data-confirm') === '1') { b.removeAttribute('data-confirm'); b.textContent = 'Delete saved'; } }, 5000);
+            }
+        }
+    };
+
+    obj.onSavedChange = function (event) {
+        var sel = event ? (event.target || event.srcElement) : null;
+        if (!sel || sel.id !== 'itprofSavedSel') return;
+        var ph = pluginHandler.itprofile, id = sel.value;
+        sel.selectedIndex = 0;
+        if (!id || !ph.elCan('saveRecord') || typeof currentNode === 'undefined' || currentNode == null) return;
+        var st = document.getElementById('itprofStatus');
+        if (st) { st.style.color = ''; st.textContent = 'Opening the saved profile...'; }
+        meshserver.send({ action: 'plugin', plugin: 'itprofile', pluginaction: 'loadProfile', nodeid: currentNode._id, id: id });
     };
 
     obj.buildPrintable = function (root) {
@@ -824,11 +980,40 @@ module.exports.itprofile = function (parent) {
         }
     };
 
+    // The database controls: shown with the permission and the server's answer that the database is on; Save also needs a result on screen.
+    obj.syncDb = function () {
+        var ph = pluginHandler.itprofile;
+        var here = document.getElementById('itprofRoot');
+        ph.bindRoot(here);
+        var can = ph.elCan('deviceTab') && ph.elCan('runScan');
+        var nid = (typeof currentNode !== 'undefined' && currentNode != null) ? currentNode._id : null;
+        var store = (nid != null && ph._store) ? ph._store[nid] : null;
+        var dbOn = !!(can && ph.elCan('saveRecord') && store && store.enabled === true);
+        var sv = document.getElementById('itprofSaveBtn'), sel = document.getElementById('itprofSavedSel'), dl = document.getElementById('itprofDelBtn');
+        var items = (dbOn && store.items) ? store.items : [];
+        if (sv) { sv.style.display = dbOn ? '' : 'none'; sv.disabled = !dbOn || !here || !here._itp; }
+        if (dl) dl.style.display = (dbOn && items.length) ? '' : 'none';
+        if (sel) {
+            sel.style.display = (dbOn && items.length) ? '' : 'none';
+            var sig = items.map(function (i) { return i.id; }).join(',');
+            if (sel.getAttribute('data-sig') !== sig) {                // rebuild the list only when it changed
+                sel.setAttribute('data-sig', sig);
+                var h = '<option value="">Saved profiles (' + items.length + ')...</option>';
+                for (var q = 0; q < items.length; q++) {
+                    var it = items[q], when = new Date(it.at);
+                    h += '<option value="' + ph.esc(it.id) + '">' + ph.esc(when.toLocaleString() + ' - ' + (it.by || '?') + ' - ' + (it.kind === 'form' ? 'saved form' : 'scan only')) + '</option>';
+                }
+                sel.innerHTML = h;
+            }
+        }
+    };
+
     obj.applyPermissions = function () {                      // hide what this user may not use (tab already built)
         var ph = pluginHandler.itprofile, can = ph.elCan('runScan');
         var b = document.getElementById('itprofRefreshBtn'), p = document.getElementById('itprofPrintBtn'), here = document.getElementById('itprofRoot');
         if (b) { b.disabled = !can || !!(here && here._scanning); b.style.display = can ? '' : 'none'; }   // off while a scan runs
         if (p) { p.disabled = !can || !here || !here._itp; p.style.display = can ? '' : 'none'; }
+        ph.syncDb();
         var st = document.getElementById('itprofStatus');
         if (st) {
             if (!can) { st.innerHTML = 'You can view this tab, but you do not have permission to run scans on this device.'; st.setAttribute('data-perm', '1'); }
@@ -972,6 +1157,13 @@ module.exports.itprofile = function (parent) {
         }
 
         if (typeof currentNode == 'undefined' || currentNode == null || currentNode._id != nodeid) return;
+        if (allowed.saveRecord === true) {                                  // the database: list the saved profiles of this device once
+            ph._storeAsked = ph._storeAsked || {};
+            if (!ph._storeAsked[nodeid]) { ph._storeAsked[nodeid] = true; ph.requestProfiles(true); }
+        } else {
+            if (ph._store) delete ph._store[nodeid];
+            if (ph._storeAsked) delete ph._storeAsked[nodeid];
+        }
         var shown = !!document.getElementById('p19ph-pluginItProfile');
         if (!tabOk) { if (shown) ph.removeTab(); return; }                 // the tab permission is gone (twice in a row): take the tab out
         if (shown && before != null && before.key === key) return;         // nothing changed
@@ -986,12 +1178,16 @@ module.exports.itprofile = function (parent) {
     // ==========================================
 
     obj.PERMISSIONS = {
+        saveRecord: { title: 'IT Profile: Save, open and delete saved profiles', desc: 'Lets the user save the IT profile of a device (scan result, edits and record details) to the plugin database, open saved profiles and delete them. Also needs the tab and scan permissions.', default: 'denied' },
         deviceTab: { title: 'IT Profile: View the IT Profile tab on a device', desc: 'Lets the user open the IT Profile tab for devices they can access.', default: 'denied' },
         runScan:   { title: 'IT Profile: Run an inventory scan', desc: 'Lets the user start a hardware/software inventory scan on the device and view or print the result. Also needs the tab permission.', default: 'denied' }
     };
     obj.REQUEST_TTL = 3 * 60 * 1000;               // a scan must answer within 3 minutes
     obj.MAX_RESULT_CHARS = 2 * 1024 * 1024;        // an agent result larger than this is discarded
     obj.MAX_ACTIVE_PER_USER = 10;                  // scans in flight at once for one user (across all devices)
+    obj.MAX_FORM_CHARS = 200000;                   // a saved form larger than this is refused
+    obj.MAX_WRITES_PER_HOUR = 120;                 // saves and deletions per user and hour
+    obj._writes = Object.create(null);
     obj.MIN_SCAN_GAP = 2000;                       // ms between scan requests from one session for one device
     obj._pending = Object.create(null);            // reqid  -> { sid, uid, nodeid, t }   one entry per scan in flight
     obj._busy = Object.create(null);               // nodeid -> reqid                     one scan per device at a time
@@ -1068,7 +1264,7 @@ module.exports.itprofile = function (parent) {
     //  - the user needs normal MeshCentral rights on the device AND the plugin permission
     //  - scanning also needs the tab permission: you manage what you are allowed to view
     obj.authorize = function (user, nodeid) {
-        var none = { deviceTab: false, runScan: false };
+        var none = { deviceTab: false, runScan: false, saveRecord: false };
         return new Promise(function (resolve) {
             try {
                 var web = obj.meshServer.webserver, live = (user != null && web.users) ? web.users[user._id] : null;
@@ -1086,12 +1282,252 @@ module.exports.itprofile = function (parent) {
                             var allowed = {};
                             keys.forEach(function (k, i) { allowed[k] = (r[i] === true); });
                             allowed.runScan = (allowed.runScan && allowed.deviceTab);
+                            allowed.saveRecord = (allowed.saveRecord && allowed.runScan);        // the database holds scan results: it needs the scan permission too
                             resolve({ allowed: allowed });
                         }, function () { resolve({ allowed: none }); });
                     } catch (e) { resolve({ allowed: none }); }
                 });
             } catch (e) { resolve({ allowed: none }); }
         });
+    };
+
+    // ==========================================
+    // Part 4: Database. A NeDB file that only this plugin uses, encrypted at rest.
+    //  - every line of the file (documents, indexes, deletions) is encrypted and authenticated with AES-256-GCM, so the file
+    //    reveals nothing without the key and a changed line is detected, not silently accepted
+    //  - the key comes from the ITPROFILE_DB_KEY environment variable (64 hex characters) or from plugin-itprofile.key, a file
+    //    created on first start that only its owner can read; losing the key means losing the data
+    //  - a file that cannot be opened (wrong key, changed line) is left untouched and storage stays off
+    //  - nothing is read or written for a browser without the saveRecord permission on that device (checked on every request)
+    //  - the browser never supplies scan data: a saved form is stored with the scan result the server itself delivered
+    // ==========================================
+    obj.STORE_DEFAULTS = { database: true, autoSaveScans: true, keepScans: 3, keepForms: 10, storeProductKey: true };
+    obj.store = { on: false, db: null, why: 'not started', opts: null, ready: Promise.resolve(false) };
+    obj._recent = Object.create(null);              // last scan delivered per device (memory only), the base of a form saved without a stored scan
+
+    obj.readStoreOptions = function () {            // plugin-itprofile.json next to the database; every value is optional
+        var o = {}, d = obj.STORE_DEFAULTS;
+        Object.keys(d).forEach(function (k) { o[k] = d[k]; });
+        try {
+            var fs = require('fs'), file = obj.meshServer.getConfigFilePath('plugin-itprofile.json');
+            if (fs.existsSync(file)) {
+                var c = JSON.parse(fs.readFileSync(file, 'utf8'));
+                if (c != null && typeof c == 'object') {
+                    ['database', 'autoSaveScans', 'storeProductKey'].forEach(function (k) { if (typeof c[k] == 'boolean') o[k] = c[k]; });
+                    if (Number.isInteger(c.keepScans) && c.keepScans >= 0 && c.keepScans <= 20) o.keepScans = c.keepScans;
+                    if (Number.isInteger(c.keepForms) && c.keepForms >= 1 && c.keepForms <= 100) o.keepForms = c.keepForms;
+                }
+            }
+        } catch (e) { console.log('IT Profile: plugin-itprofile.json could not be read, using the defaults (' + ((e && e.message) || e) + ')'); }
+        if (String(process.env.ITPROFILE_DB || '').toLowerCase() === 'off') o.database = false;
+        return o;
+    };
+
+    obj.loadStoreKey = function (dbFile) {         // returns a 32-byte Buffer, or throws with the reason
+        var fs = require('fs'), env = process.env.ITPROFILE_DB_KEY;
+        if (typeof env == 'string' && env.length > 0) {
+            if (!/^[0-9a-fA-F]{64}$/.test(env)) throw new Error('ITPROFILE_DB_KEY must be 64 hexadecimal characters (32 bytes)');
+            return Buffer.from(env, 'hex');
+        }
+        var keyFile = obj.meshServer.getConfigFilePath('plugin-itprofile.key');
+        if (fs.existsSync(keyFile)) {
+            var text = fs.readFileSync(keyFile, 'utf8').trim();
+            if (!/^[0-9a-fA-F]{64}$/.test(text)) throw new Error('plugin-itprofile.key does not hold 64 hexadecimal characters');
+            return Buffer.from(text, 'hex');
+        }
+        if (fs.existsSync(dbFile) && fs.statSync(dbFile).size > 0) throw new Error('the database file exists but its key file plugin-itprofile.key is missing (a new key could not open it)');
+        var key = crypto.randomBytes(32);
+        fs.writeFileSync(keyFile, key.toString('hex') + '\n', { flag: 'wx', mode: 0o600 });       // never overwrites; readable by its owner only
+        return key;
+    };
+
+    obj.initStore = function () {
+        obj.store = { on: false, db: null, why: 'off', opts: null, ready: Promise.resolve(false) };
+        try {
+            var opts = obj.readStoreOptions();
+            obj.store.opts = opts;
+            if (!opts.database) { obj.store.why = 'switched off by configuration'; obj.store.pub = 'switched off by configuration'; obj.logStore(); return; }
+            var dbFile = obj.meshServer.getConfigFilePath('plugin-itprofile.db');
+            var key = obj.loadStoreKey(dbFile), AAD = Buffer.from('itprofile-db-v1');
+            var Datastore = null;
+            ['@seald-io/nedb', 'nedb'].forEach(function (name) {
+                if (Datastore != null) return;
+                try { Datastore = require(name); } catch (e) {          // not beside the plugin: look where MeshCentral itself runs from
+                    var where = [process.cwd(), obj.meshServer.datapath, (require.main && require.main.filename) ? require('path').dirname(require.main.filename) : null].filter(function (x) { return typeof x == 'string'; });
+                    try { Datastore = require(require.resolve(name, { paths: where })); } catch (e2) { }
+                }
+            });
+            if (Datastore == null) throw new Error('the NeDB package (@seald-io/nedb) was not found');
+            var db = new Datastore({
+                filename: dbFile, autoload: false, corruptAlertThreshold: 0,       // one unreadable line makes the file refuse to open: nothing is ever silently dropped
+                afterSerialization: function (plain) {
+                    var iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key, iv);
+                    c.setAAD(AAD);
+                    var ct = Buffer.concat([c.update(plain, 'utf8'), c.final()]);
+                    return Buffer.concat([Buffer.from([1]), iv, c.getAuthTag(), ct]).toString('base64');       // format 1 | iv | tag | ciphertext
+                },
+                beforeDeserialization: function (line) {
+                    var b = Buffer.from(line, 'base64');
+                    if (b.length < 29 || b[0] !== 1) throw new Error('not an IT Profile record');
+                    var d = crypto.createDecipheriv('aes-256-gcm', key, b.slice(1, 13));
+                    d.setAAD(AAD); d.setAuthTag(b.slice(13, 29));
+                    return Buffer.concat([d.update(b.slice(29)), d.final()]).toString('utf8');
+                }
+            });
+            if (typeof db.insertAsync != 'function' || typeof db.loadDatabaseAsync != 'function') throw new Error('this NeDB version is too old (it has no promise API)');
+            obj.store.db = db;
+            obj.store.ready = db.loadDatabaseAsync().then(function () {
+                try { require('fs').chmodSync(dbFile, 0o600); } catch (e) { }
+                db.ensureIndexAsync({ fieldName: 'nodeid' }).catch(function () { });
+                try { db.setAutocompactionInterval(3600000); var timer = db._autocompactionIntervalId; if (timer && timer.unref) timer.unref(); } catch (e) { }   // the timer must not keep MeshCentral from stopping
+                obj.store.on = true; obj.store.why = 'on';
+                obj.logStore(); return true;
+            }, function (err) {
+                obj.store.on = false; obj.store.why = 'the database file could not be opened (wrong key, or a changed or damaged line); the file was not modified';
+                console.log('IT Profile database: ' + obj.store.why + ' [' + String((err && err.message) || err).substring(0, 160) + ']'); return false;
+            });
+        } catch (e) {
+            obj.store.on = false; obj.store.why = String((e && e.message) || e).substring(0, 200);
+            obj.store.ready = Promise.resolve(false); obj.logStore();
+        }
+    };
+
+    obj.logStore = function () { console.log('IT Profile database: ' + (obj.store.on ? 'on, encrypted (AES-256-GCM)' : ('OFF - ' + obj.store.why))); };
+    obj.closeStore = function () { try { if (obj.store.db) obj.store.db.stopAutocompaction(); } catch (e) { } };
+
+    obj.remember = function (nodeid, scan) {
+        obj._recent[nodeid] = scan;
+        var ids = Object.keys(obj._recent);
+        if (ids.length > 40) delete obj._recent[ids[0]];
+    };
+
+    // Everything below resolves to null/false on failure and never rejects: a database problem must not break scanning.
+    // NeDB keeps every document in memory. A scan is about 8 times smaller compressed, which is the difference between
+    // about 3.5 GB and about 200 MB for 5000 devices. Documents written by 1.4.0 before this (plain "scan") are still read.
+    obj.packScan = function (scan) { return zlib.gzipSync(Buffer.from(JSON.stringify(scan), 'utf8'), { level: 6 }).toString('base64'); };
+    obj.docScan = function (doc) {
+        try {
+            if (doc == null) return null;
+            if (typeof doc.scanZ == 'string') return JSON.parse(zlib.gunzipSync(Buffer.from(doc.scanZ, 'base64'), { maxOutputLength: 8 * 1024 * 1024 }).toString('utf8'));
+            return (doc.scan != null && typeof doc.scan == 'object') ? doc.scan : null;
+        } catch (e) { return null; }
+    };
+    obj.scrub = function (scan) {
+        if (obj.store.opts && obj.store.opts.storeProductKey === false && scan != null) { var c = JSON.parse(JSON.stringify(scan)); c.productKey = null; return c; }
+        return scan;
+    };
+    obj.pruneProfiles = function (db, nodeid, kind, keep) {
+        return db.findAsync({ type: 'profile', nodeid: nodeid, kind: kind }).sort({ at: -1 }).skip(keep).then(function (old) {
+            return Promise.all(old.map(function (d) { return db.removeAsync({ _id: d._id }, {}); }));
+        });
+    };
+    obj.storeScan = function (nodeid, uid, scan) {
+        return obj.store.ready.then(function (ok) {
+            if (!ok || !obj.store.opts.autoSaveScans || obj.store.opts.keepScans < 1) return null;
+            return obj.store.db.insertAsync({ type: 'profile', kind: 'scan', nodeid: nodeid, at: Date.now(), by: uid, scanZ: obj.packScan(obj.scrub(scan)) }).then(function (doc) {
+                return obj.pruneProfiles(obj.store.db, nodeid, 'scan', obj.store.opts.keepScans).then(function () { return doc._id; });
+            });
+        }).catch(function (e) { obj.log('dbwrite|' + nodeid, 'could not store a scan result: ' + ((e && e.message) || e)); return null; });
+    };
+
+    // A saved form is the technician's edits and manual fields. Each value is a bounded string; positions are kept, because
+    // they refer to the rows and fields of the scan the form belongs to.
+    obj.cleanForm = function (f) {
+        function isObj(v) { return v != null && typeof v == 'object' && !Array.isArray(v); }
+        function str(v, max) {
+            if (typeof v == 'number' && isFinite(v)) v = String(v);
+            if (typeof v != 'string') return null;
+            return v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u2028\u2029]/g, '').substring(0, max);
+        }
+        if (!isObj(f)) return null;
+        var rc = isObj(f.rec) ? f.rec : {};
+        var o = { rec: { date: str(rc.date, 32), controlNo: str(rc.controlNo, 64), user: str(rc.user, 128), dept: str(rc.dept, 128) }, rows: [], sys: [], sw: [], so: [] };
+        (Array.isArray(f.rows) ? f.rows.slice(0, 300) : []).forEach(function (r) {
+            r = isObj(r) ? r : {};
+            o.rows.push({ c: str(r.c, 128), s: str(r.s, 512), n: str(r.n, 512), d: str(r.d, 32), k: str(r.k, 64) });
+        });
+        (Array.isArray(f.sys) ? f.sys.slice(0, 40) : []).forEach(function (v) { o.sys.push(str(v, 512)); });
+        (Array.isArray(f.sw) ? f.sw.slice(0, 100) : []).forEach(function (r) { o.sw.push(isObj(r) ? { on: r.on === true, v: str(r.v, 128) } : null); });      // null = left as scanned
+        (Array.isArray(f.so) ? f.so.slice(0, 3) : []).forEach(function (v) { o.so.push(str(v, 128)); });
+        return o;
+    };
+
+    // A rejected promise that nobody handles can stop the whole MeshCentral process, and this plugin runs inside it.
+    // Every top-level chain of this plugin ends here: the failure is logged once a minute and the request is dropped.
+    obj.guard = function (promise, what) {
+        return Promise.resolve(promise).catch(function (e) { try { obj.log('err|' + what, what + ' failed: ' + String((e && e.message) || e).substring(0, 200)); } catch (x) { } });
+    };
+
+    obj.shortName = function (uid) { return String(uid || '').split('/').pop().replace(/[\u0000-\u001f\u007f]/g, '').substring(0, 64); };
+    obj.validDocId = function (id) { return typeof id == 'string' && /^[A-Za-z0-9]{1,40}$/.test(id); };
+
+    obj.sendProfiles = function (ws, nodeid, extra) {
+        var m = { action: 'plugin', plugin: 'itprofile', method: 'onProfiles', nodeid: nodeid, enabled: obj.store.on === true, items: [] };
+        Object.keys(extra || {}).forEach(function (k) { m[k] = extra[k]; });
+        try { ws.send(JSON.stringify(m)); } catch (e) { }
+    };
+    obj.listItems = function (nodeid) {
+        return obj.store.db.findAsync({ type: 'profile', nodeid: nodeid }).sort({ at: -1 }).limit(60).then(function (docs) {
+            return docs.map(function (d) { return { id: d._id, at: d.at, by: obj.shortName(d.by), kind: (d.kind === 'form' ? 'form' : 'scan') }; });
+        });
+    };
+
+    // listProfiles / loadProfile / saveProfile / deleteProfiles: one decision point, then one database operation.
+    obj.profileAction = function (user, ws, nodeid, command) {
+        var act = command.pluginaction;
+        obj.guard(obj.authorize(user, nodeid).then(function (r) {
+            if (r.allowed.saveRecord !== true) { obj.log('prof|' + user._id + '|' + nodeid, 'refused ' + user._id + ' ' + act + ' on ' + nodeid + ': no saveRecord permission'); obj.sendAccess(ws, nodeid, r.allowed); return null; }
+            return obj.store.ready.then(function (ok) {
+                var fail = function (text) { obj.sendProfiles(ws, nodeid, { ok: false, message: text, items: [] }); };
+                if (!ok) { fail('The database is not available: ' + (obj.store.pub || 'it could not be started; see the MeshCentral server console') + '.'); return; }
+                var db = obj.store.db, when = Date.now();
+                if (act === 'listProfiles') {
+                    return obj.listItems(nodeid).then(function (items) { obj.sendProfiles(ws, nodeid, { ok: true, items: items, auto: command.auto === true }); });
+                }
+                if (act === 'loadProfile') {
+                    if (!obj.validDocId(command.id)) { fail('That saved profile is not valid.'); return; }
+                    return db.findOneAsync({ _id: command.id, type: 'profile', nodeid: nodeid }).then(function (doc) {          // bound to this device: an id from another device finds nothing
+                        var scan = doc ? obj.cleanInventory(obj.docScan(doc)) : null;
+                        if (doc == null || scan == null || scan.error != null) { fail('That saved profile was not found.'); return; }
+                        var msg = { action: 'plugin', plugin: 'itprofile', method: 'loadInventoryData', nodeid: nodeid, data: scan, baseId: doc._id, saved: { id: doc._id, at: doc.at, by: obj.shortName(doc.by), kind: (doc.kind === 'form' ? 'form' : 'scan') }, form: (doc.kind === 'form' ? obj.cleanForm(doc.form) : null) };
+                        var text = JSON.stringify(msg);
+                        if (text.length > obj.MAX_RESULT_CHARS) { fail('That saved profile is too large to open.'); return; }
+                        try { ws.send(text); } catch (e) { }
+                    });
+                }
+                if (act === 'saveProfile' || act === 'deleteProfiles') {                   // writes per user and hour, whatever the number of sessions
+                    var hour = obj._writes[user._id] = (obj._writes[user._id] || []).filter(function (t) { return (when - t) < 3600000; });
+                    if (hour.length >= obj.MAX_WRITES_PER_HOUR) { fail('Too many saves in the last hour. Try again later.'); return; }
+                    hour.push(when);
+                    if (Object.keys(obj._writes).length > 500) { Object.keys(obj._writes).forEach(function (k) { if (obj._writes[k].length === 0) delete obj._writes[k]; }); }
+                }
+                if (act === 'deleteProfiles') {
+                    var g = ws._itprofileDb; if (g != null && (when - g) < 1000) { fail('Wait a moment and try again.'); return; }
+                    ws._itprofileDb = when;
+                    return db.removeAsync({ type: 'profile', nodeid: nodeid }, { multi: true }).then(function (n) {
+                        obj.log('del|' + user._id + '|' + nodeid, user._id + ' deleted the saved profiles of ' + nodeid + ' (' + n + ')');
+                        obj.sendProfiles(ws, nodeid, { ok: true, items: [], message: 'Saved profiles deleted.' });
+                    });
+                }
+                if (act === 'saveProfile') {
+                    var g2 = ws._itprofileDb; if (g2 != null && (when - g2) < 1000) { fail('Wait a moment and try again.'); return; }
+                    ws._itprofileDb = when;
+                    var form = obj.cleanForm(command.form);
+                    if (form == null || JSON.stringify(form).length > obj.MAX_FORM_CHARS) { fail('The form could not be saved: it is not valid or too large.'); return; }
+                    var base = obj.validDocId(command.baseId) ? db.findOneAsync({ _id: command.baseId, type: 'profile', nodeid: nodeid }) : Promise.resolve(null);
+                    return base.then(function (b) {
+                        var scan = (b != null) ? obj.docScan(b) : null; if (scan == null) scan = obj._recent[nodeid] || null;
+                        if (scan == null) { fail('The scan this form belongs to is no longer available. Scan the device again, then save.'); return; }
+                        return db.insertAsync({ type: 'profile', kind: 'form', nodeid: nodeid, at: when, by: user._id, scanZ: obj.packScan(obj.scrub(scan)), form: form }).then(function (doc) {
+                            return obj.pruneProfiles(db, nodeid, 'form', obj.store.opts.keepForms).then(function () { return obj.listItems(nodeid); }).then(function (items) {
+                                obj.log('save|' + user._id + '|' + nodeid, user._id + ' saved a profile of ' + nodeid);
+                                obj.sendProfiles(ws, nodeid, { ok: true, items: items, savedId: doc._id, savedAt: when, message: 'Saved to the database.' });
+                            });
+                        });
+                    });
+                }
+            });
+        }).catch(function (e) { obj.log('dberr|' + nodeid, act + ' failed: ' + ((e && e.message) || e)); obj.sendProfiles(ws, nodeid, { ok: false, message: 'The database request failed.', items: [] }); }), 'profile request');
     };
 
     // ==========================================
@@ -1131,7 +1567,7 @@ module.exports.itprofile = function (parent) {
     };
 
     obj.startScan = function (user, ws, nodeid) {
-        return obj.authorize(user, nodeid).then(function (r) {
+        return obj.guard(obj.authorize(user, nodeid).then(function (r) {
             if (r.allowed.runScan !== true) { obj.sendAccess(ws, nodeid, r.allowed); return; }   // refused: the tab learns it has no access
             var sid = ws.sessionId, agent = obj.meshServer.webserver.wsagents[nodeid];
             if (typeof sid != 'string' || agent == null || agent.dbNodeKey !== nodeid) { obj.sendError(ws, nodeid, 'Agent is offline or disconnected.'); return; }
@@ -1161,7 +1597,7 @@ module.exports.itprofile = function (parent) {
                 return;
             }
             console.log('IT Profile: scan started by ' + String(user._id).replace(/[^\x20-\x7e]/g, '?') + ' on ' + nodeid);
-        });
+        }), 'scan start');
     };
 
     // Everything an agent sends is untrusted: a compromised endpoint can send anything. The browser only ever receives
@@ -1225,9 +1661,10 @@ module.exports.itprofile = function (parent) {
         // The checklist keeps three states apart: not installed (null), installed without a version ("") and installed with one.
         if (isObj(raw.installedSoftwareChecklist)) {
             Object.keys(raw.installedSoftwareChecklist).slice(0, 100).forEach(function (k) {
-                if (k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+                var name = str(k, 128);                                                  // sanitize first: removing control characters can create a forbidden name
+                if (name == null || name === '__proto__' || name === 'constructor' || name === 'prototype' || k === '__proto__') return;
                 var v = raw.installedSoftwareChecklist[k];
-                o.installedSoftwareChecklist[str(k, 128)] = (v === null || v === undefined) ? null : str(v, 128);
+                o.installedSoftwareChecklist[name] = (v === null || v === undefined) ? null : str(v, 128);
             });
         }
         if (isObj(raw.scanStatus)) SECTIONS.forEach(function (k) { if (STATES.indexOf(raw.scanStatus[k]) >= 0) o.scanStatus[k] = raw.scanStatus[k]; });
@@ -1258,18 +1695,28 @@ module.exports.itprofile = function (parent) {
             var said = (clean != null) ? clean.error : command.message;
             response.message = (typeof said == 'string' && said.length > 0) ? said.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').substring(0, 2000) : 'The agent did not return inventory data.';
         }
-        var text = JSON.stringify(response);
-        if (text.length > obj.MAX_RESULT_CHARS) {
-            text = JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', nodeid: e.nodeid, message: 'The agent result was too large and was discarded.' });
+        if (JSON.stringify(response).length > obj.MAX_RESULT_CHARS) {
+            response = { action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', nodeid: e.nodeid, message: 'The agent result was too large and was discarded.' };
         }
 
         var web = obj.meshServer.webserver;
-        obj.authorize(web.users ? web.users[e.uid] : null, e.nodeid).then(function (r) {
+        obj.guard(obj.authorize(web.users ? web.users[e.uid] : null, e.nodeid).then(function (r) {
             var ws = web.wssessions2 ? web.wssessions2[e.sid] : null;
-            if (ws == null || (ws.userid != null && ws.userid !== e.uid)) return;
-            if (r.allowed.runScan === true) { try { ws.send(text); } catch (x) { } }
-            else obj.sendAccess(ws, e.nodeid, r.allowed);                       // permission was revoked while the scan ran
-        });
+            if (r.allowed.runScan !== true) {                                      // permission was revoked while the scan ran
+                if (ws != null && (ws.userid == null || ws.userid === e.uid)) obj.sendAccess(ws, e.nodeid, r.allowed);
+                return;
+            }
+            var deliver = function () {
+                if (ws == null || (ws.userid != null && ws.userid !== e.uid)) return;
+                var text = JSON.stringify(response);
+                if (text.length > obj.MAX_RESULT_CHARS) text = JSON.stringify({ action: 'plugin', plugin: 'itprofile', method: 'loadInventoryError', nodeid: e.nodeid, message: 'The agent result was too large and was discarded.' });
+                try { ws.send(text); } catch (x) { }
+            };
+            if (response.method === 'loadInventoryData') {
+                obj.remember(e.nodeid, response.data);
+                obj.guard(obj.storeScan(e.nodeid, e.uid, response.data).then(function (id) { if (id) response.baseId = id; deliver(); }), 'result delivery');
+            } else deliver();
+        }), 'result delivery');
     };
 
     obj.fromBrowser = function (command, session) {
@@ -1283,7 +1730,7 @@ module.exports.itprofile = function (parent) {
             var now = Date.now(), prev = ws._itprofileCheck;
             if (prev != null && prev.nodeid === nodeid && (now - prev.t) < 2000) return;   // throttle: same session, same device
             ws._itprofileCheck = { nodeid: nodeid, t: now };
-            obj.authorize(user, nodeid).then(function (r) { obj.sendAccess(ws, nodeid, r.allowed); });
+            obj.guard(obj.authorize(user, nodeid).then(function (r) { obj.sendAccess(ws, nodeid, r.allowed); }), 'access check');
             return;
         }
         if (command.pluginaction === 'getInventory') {
@@ -1293,6 +1740,7 @@ module.exports.itprofile = function (parent) {
             obj.startScan(user, ws, nodeid);
             return;
         }
+        if (command.pluginaction === 'listProfiles' || command.pluginaction === 'loadProfile' || command.pluginaction === 'saveProfile' || command.pluginaction === 'deleteProfiles') { obj.profileAction(user, ws, nodeid, command); return; }
         if (command.pluginaction === 'inventoryData' || command.pluginaction === 'inventoryError') {
             obj.log('spoof|' + user._id, 'ignored an agent-only message sent by a browser session of ' + user._id);
         }
